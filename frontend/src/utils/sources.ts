@@ -1,0 +1,31 @@
+export const OFFICIAL_SOURCES = [
+  "Chromepet",
+  "Padi",
+  "PNM",
+  "KPM",
+  "Pondy",
+  "TPJ",
+  "SLM",
+  "CBE",
+  "TVL",
+  "NGL",
+  "TVM",
+  "VLY",
+  "Other marketing",
+] as const;
+
+export const OFFICIAL_SOURCE_TARGETS: Record<string, number> = {
+  Chromepet: 300,
+  Padi: 300,
+  PNM: 100,
+  KPM: 50,
+  Pondy: 30,
+  TPJ: 10,
+  SLM: 10,
+  CBE: 10,
+  TVL: 10,
+  NGL: 10,
+  TVM: 10,
+  VLY: 10,
+  "Other marketing": 150,
+};

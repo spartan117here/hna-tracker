@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pothys_hna_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hna_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hna_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-hna_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hna_user} -d ${POSTGRES_DB:-hna_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pothys_hna_backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-hna_user}:${POSTGRES_PASSWORD:-hna_dev_password}@postgres:5432/${POSTGRES_DB:-hna_db}
+      SECRET_KEY: ${SECRET_KEY:-dev-only-change-me-pothys-hna-secret-key-2026-32chars}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      BACKEND_CORS_ORIGINS: http://localhost:5173,http://localhost:3000
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+      SHARED_LOGIN_USERNAME: ${SHARED_LOGIN_USERNAME:-HNA_TRACKER}
+      SHARED_LOGIN_PASSWORD: ${SHARED_LOGIN_PASSWORD:-HNA_1234}
+    ports:
+      - "8000:8000"
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: pothys_hna_frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000/api/v1
+    ports:
+      - "5173:5173"
+
+volumes:
+  postgres_data:
