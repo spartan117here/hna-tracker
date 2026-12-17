@@ -26,19 +26,13 @@
    ```powershell
    pip install -r requirements.txt
    ```
-3. Configure `backend/.env`:
-   - For **PostgreSQL**:
-     ```env
-     DATABASE_URL=postgresql+psycopg2://hna_user:your_password@localhost:5432/hna_db
-     SECRET_KEY=replace-with-a-32-char-random-secret
-     SEED_DEMO_DATA=true
-     ```
-   - For local testing without a local PostgreSQL server (SQLite with enforced foreign keys):
-     ```env
-     DATABASE_URL=sqlite:///./hna_local.db
-     SECRET_KEY=local-dev-pothys-hna-event-management-secret-key-2026-32bytes
-     SEED_DEMO_DATA=true
-     ```
+3. Configure `backend/.env` for **PostgreSQL** (Supabase Session Pooler or local Docker PostgreSQL):
+   ```env
+   DATABASE_URL=postgresql+psycopg2://postgres.[PROJECT-REF]:[YOUR-SUPABASE-DB-PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres?sslmode=require
+   SECRET_KEY=replace-with-a-32-char-random-secret
+   SEED_DEMO_DATA=false
+   ```
+   SQLite is disabled in runtime; always supply a PostgreSQL connection string. See [docs/deployment-render-supabase.md](deployment-render-supabase.md) for Render + Supabase setup details.
 4. Apply database migrations:
    ```powershell
    alembic upgrade head

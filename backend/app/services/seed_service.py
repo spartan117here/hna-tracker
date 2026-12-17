@@ -326,10 +326,8 @@ def seed_initial_data(db: Session) -> None:
                     display_order=order,
                 )
             )
-        else:
+        elif existing_targets[src_name].branch_id is None and b_id is not None:
             existing_targets[src_name].branch_id = b_id
-            existing_targets[src_name].invite_target = target
-            existing_targets[src_name].display_order = order
     db.flush()
 
     # 6. Pending Incentive Policy
@@ -347,7 +345,7 @@ def seed_initial_data(db: Session) -> None:
         )
         db.flush()
 
-    # 7. Single Shared Application Login Account (always synced with environment configuration)
+    # 7. Single Shared Application Login Account (securely initialized without creating extra users)
     shared_username = settings.SHARED_LOGIN_USERNAME.strip()
     shared_password = settings.SHARED_LOGIN_PASSWORD
     super_admin_role = role_by_code["super_admin"]
@@ -362,6 +360,10 @@ def seed_initial_data(db: Session) -> None:
             existing_user.is_active = False
 
     if shared_user is None:
+        if not shared_password:
+            raise RuntimeError(
+                f"SHARED_LOGIN_PASSWORD must be configured to initialize the '{shared_username}' account."
+            )
         shared_user = User(
             username=shared_username,
             email="hna-tracker@pothysswarnamahal.com",
@@ -380,12 +382,15 @@ def seed_initial_data(db: Session) -> None:
         shared_user.branch_id = None
         shared_user.employee_id = None
         shared_user.is_active = True
-        pw_customized = db.execute(
-            select(SystemSetting).where(SystemSetting.setting_key == "shared_password_customized")
-        ).scalar_one_or_none()
-        if not (pw_customized and (pw_customized.setting_value or {}).get("customized")):
-            if not verify_password(shared_password, shared_user.hashed_password):
-                shared_user.hashed_password = hash_password(shared_password)
+        # Never overwrite an existing production user's password on startup;
+        # password changes happen explicitly via Settings -> Change Password.
+        if not settings.is_production and shared_password:
+            pw_customized = db.execute(
+                select(SystemSetting).where(SystemSetting.setting_key == "shared_password_customized")
+            ).scalar_one_or_none()
+            if not (pw_customized and (pw_customized.setting_value or {}).get("customized")):
+                if not verify_password(shared_password, shared_user.hashed_password):
+                    shared_user.hashed_password = hash_password(shared_password)
 
     has_super_role = db.execute(
         select(UserRole).where(
@@ -397,9 +402,9 @@ def seed_initial_data(db: Session) -> None:
         db.add(UserRole(user_id=shared_user.id, role_id=super_admin_role.id))
     db.flush()
 
-    # 8. Synthetic Demo Employees and Sample Business Records (only on fresh DB when SEED_DEMO_DATA=true)
+    # 8. Synthetic Demo Employees and Sample Business Records (only when explicitly enabled in non-production)
     has_customers = db.execute(select(Customer.id).limit(1)).scalar_one_or_none() is not None
-    if not settings.SEED_DEMO_DATA or has_customers:
+    if not settings.allow_demo_seeding or has_customers:
         db.commit()
         return
 

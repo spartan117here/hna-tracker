@@ -20,7 +20,7 @@ Production-oriented full-stack web application for managing Pothys Swarna Mahal'
 
 ## Technology Stack
 - **Frontend**: React 18, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query, Recharts, Lucide React, Axios, React Hook Form, Zod, Vitest
-- **Backend**: Python 3.13, FastAPI, SQLAlchemy 2.0, Pydantic v2, Alembic, PostgreSQL (with SQLite FK-enforced local fallback option), PyJWT, Bcrypt, Pandas, OpenPyXL, Pytest
+- **Backend**: Python 3.13, FastAPI, SQLAlchemy 2.0, Pydantic v2, Alembic, PostgreSQL (Supabase / psycopg2), PyJWT, Bcrypt, Pandas, OpenPyXL, Pytest
 
 ## Project Structure
 ```text

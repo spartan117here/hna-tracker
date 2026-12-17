@@ -10,7 +10,7 @@ def utc_now() -> datetime:
 
 
 class FlexibleJSON(TypeDecorator):
-    """Cross-dialect JSON type: uses JSONB on PostgreSQL and JSON on SQLite."""
+    """PostgreSQL JSONB column type (uses generic JSON descriptor on non-PG test dialects)."""
 
     impl = JSON
     cache_ok = True

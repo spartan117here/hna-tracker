@@ -31,7 +31,7 @@ services:
       SECRET_KEY: ${SECRET_KEY:-dev-only-change-me-pothys-hna-secret-key-2026-32chars}
       ENVIRONMENT: ${ENVIRONMENT:-development}
       BACKEND_CORS_ORIGINS: http://localhost:5173,http://localhost:3000
-      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
       SHARED_LOGIN_USERNAME: ${SHARED_LOGIN_USERNAME:-HNA_TRACKER}
       SHARED_LOGIN_PASSWORD: ${SHARED_LOGIN_PASSWORD:-HNA_1234}
     ports:

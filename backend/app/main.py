@@ -1,11 +1,13 @@
 from contextlib import asynccontextmanager
+import logging
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import inspect, text
+from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
-from app.database.base import Base
-from app.database.session import SessionLocal, engine
+from app.core.config import format_safe_db_diagnostics, get_settings
+from app.database.session import get_db, get_engine, get_session_factory
 from app.modules import (
     attendance,
     auth,
@@ -24,18 +26,41 @@ from app.modules import (
 )
 from app.services.seed_service import seed_initial_data
 
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    # Ensure tables exist when running directly (Alembic migrations are primary in production)
-    Base.metadata.create_all(bind=engine)
-    with SessionLocal() as db:
-        seed_initial_data(db)
-    yield
+logger = logging.getLogger("hna.startup")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
 
 
-def create_app() -> FastAPI:
+def create_app(run_startup_seed: bool = True) -> FastAPI:
     cfg = get_settings()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if run_startup_seed:
+            logger.info(
+                "Startup configuration -> env=%s db=(%s)",
+                cfg.ENVIRONMENT,
+                format_safe_db_diagnostics(cfg.DATABASE_URL),
+            )
+            cfg.validate_runtime()
+            engine = get_engine()
+            logger.info(
+                "Normalized PostgreSQL engine ready -> %s",
+                format_safe_db_diagnostics(cfg.normalized_database_url),
+            )
+            schema_inspector = inspect(engine)
+            if not schema_inspector.has_table("branches") or not schema_inspector.has_table("alembic_version"):
+                raise RuntimeError(
+                    "Database schema is not initialized. Run 'alembic upgrade head' before starting the server."
+                )
+            session_factory = get_session_factory()
+            with session_factory() as db:
+                seed_initial_data(db)
+        yield
+
     app = FastAPI(
         title=cfg.APP_NAME,
         version=cfg.APP_VERSION,
@@ -49,6 +74,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
+        allow_origin_regex=cfg.BACKEND_CORS_ORIGIN_REGEX or None,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -74,7 +100,24 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["Health"])
     def health_check():
-        return {"status": "ok", "app": cfg.APP_NAME, "version": cfg.APP_VERSION}
+        return {
+            "status": "ok",
+            "app": cfg.APP_NAME,
+            "version": cfg.APP_VERSION,
+            "database_backend": "postgresql",
+        }
+
+    @app.get("/health/db", tags=["Health"])
+    def health_db_check(db: Session = Depends(get_db)):
+        try:
+            db.execute(text("SELECT 1"))
+            dialect = db.bind.dialect.name if db.bind is not None else "unknown"
+            return {"status": "ok", "database": "connected", "dialect": dialect}
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database connectivity check failed",
+            ) from exc
 
     return app
 
