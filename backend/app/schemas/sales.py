@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class PurchaseItemInput(BaseModel):
@@ -26,6 +26,7 @@ class PurchaseCreate(BaseModel):
     invoice_number: str = Field(..., min_length=2, max_length=100)
     invoice_date: date
     purchasing_branch_id: int
+    customer_id: Optional[int] = None
     external_customer_id: Optional[str] = Field(None, max_length=64)
     customer_name_raw: Optional[str] = Field(None, max_length=180)
     mobile_number_raw: Optional[str] = Field(None, max_length=32)
@@ -34,6 +35,21 @@ class PurchaseCreate(BaseModel):
     diamond_cts: Decimal = Field(default=Decimal("0.000"), ge=0)
     silver_weight: Decimal = Field(default=Decimal("0.000"), ge=0)
     items: List[PurchaseItemInput] = []
+
+    @model_validator(mode="after")
+    def validate_customer_or_raw_details(self) -> "PurchaseCreate":
+        if not self.invoice_number or not self.invoice_number.strip():
+            raise ValueError("Invoice number is required")
+        if self.customer_id is None:
+            has_raw = any(
+                bool(val and val.strip())
+                for val in (self.external_customer_id, self.customer_name_raw, self.mobile_number_raw)
+            )
+            if not has_raw:
+                raise ValueError(
+                    "Select a customer or provide at least one raw customer identifier (ERP Customer ID, customer name, or mobile number)"
+                )
+        return self
 
 
 class PurchaseAttributionOut(BaseModel):

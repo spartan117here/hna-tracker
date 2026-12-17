@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Search } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
+import { fetchAllPaginated, fetchPagedSearch } from "../utils/paginatedFetch";
 import type { Customer, Employee, EventItem, Invitation, PaginatedResponse } from "../types/api";
 import { AlertBanner, Card, EmptyState, PageHeader, StatusBadge, statusVariant } from "../components/UI";
 import { OFFICIAL_SOURCES } from "../utils/sources";
@@ -15,6 +16,7 @@ export const InvitationsPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState("");
   const [sourceFilter, setSourceFilter] = useState("");
   const [showAdd, setShowAdd] = useState(false);
+  const [customerDropdownSearch, setCustomerDropdownSearch] = useState("");
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   const [addForm, setAddForm] = useState({
@@ -31,13 +33,18 @@ export const InvitationsPage: React.FC = () => {
 
   const employeesQuery = useQuery({
     queryKey: ["employees-all"],
-    queryFn: async () => (await apiClient.get<PaginatedResponse<Employee>>("/employees?page_size=200")).data,
+    queryFn: async () => fetchAllPaginated<Employee>("/employees"),
   });
 
   const customersQuery = useQuery({
-    queryKey: ["customers-for-inv"],
+    queryKey: ["customers-for-inv", customerDropdownSearch.trim()],
     enabled: showAdd,
-    queryFn: async () => (await apiClient.get<PaginatedResponse<Customer>>("/customers?page_size=200")).data,
+    queryFn: async () =>
+      fetchPagedSearch<Customer>("/customers", {
+        search: customerDropdownSearch,
+        page: 1,
+        pageSize: 100,
+      }),
   });
 
   const invQuery = useQuery({
@@ -122,12 +129,24 @@ export const InvitationsPage: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div>
               <label className="block text-xs text-slate-600 mb-1">Customer *</label>
+              <input
+                placeholder="Search customer by name, ID, mobile..."
+                value={customerDropdownSearch}
+                onChange={(e) => setCustomerDropdownSearch(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-1.5 mb-1.5 text-xs border border-slate-300 rounded-md bg-white"
+              />
               <select
                 value={addForm.customer_id}
                 onChange={(e) => setAddForm({ ...addForm, customer_id: e.target.value })}
                 className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-md bg-white"
               >
-                <option value="">Select Customer</option>
+                <option value="">
+                  Select Customer ({customersQuery.data?.items.length || 0}
+                  {(customersQuery.data?.total || 0) > (customersQuery.data?.items.length || 0)
+                    ? ` of ${customersQuery.data?.total}`
+                    : ""}
+                  )
+                </option>
                 {customersQuery.data?.items.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.customer_name} {c.mobile_number ? `(${c.mobile_number})` : ""}

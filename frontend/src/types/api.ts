@@ -295,6 +295,24 @@ export interface Incentive {
   created_at: string;
 }
 
+export interface ReconciliationQueueItem {
+  id: number;
+  purchase_id: number;
+  invoice_number?: string | null;
+  invoice_date?: string | null;
+  purchasing_branch_name?: string | null;
+  customer_name_raw?: string | null;
+  external_customer_id?: string | null;
+  mobile_number_raw?: string | null;
+  total_amount?: string | null;
+  reason: string;
+  candidate_customer_ids?: number[] | null;
+  status: string;
+  resolved_customer_id?: number | null;
+  notes?: string | null;
+  created_at: string;
+}
+
 export interface ImportPreviewResponse {
   batch_id: number;
   event_id: number;

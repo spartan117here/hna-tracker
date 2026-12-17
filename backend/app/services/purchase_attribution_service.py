@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
@@ -11,6 +12,7 @@ from app.models.events import Event
 from app.models.organization import Branch
 from app.models.sales import (
     Incentive,
+    IncentiveApproval,
     IncentivePolicy,
     Purchase,
     PurchaseAdjustment,
@@ -21,6 +23,10 @@ from app.models.sales import (
 from app.schemas.sales import PurchaseAdjustmentCreate, PurchaseCreate
 from app.services.audit_service import log_audit
 from app.services.excel_import_service import normalize_mobile
+from app.services.incentive_engine_service import (
+    calculate_incentive_amount,
+    is_policy_calculation_active,
+)
 
 
 def is_date_within_event(invoice_date, event: Optional[Event]) -> bool:
@@ -119,7 +125,12 @@ def apply_purchase_attribution(
         policy = db.execute(
             select(IncentivePolicy).where(IncentivePolicy.event_id == event.id)
         ).scalar_one_or_none()
-        # Only create Incentive shell record; leave calculated_incentive_amount as None until policy formula is approved!
+        policy_active = is_policy_calculation_active(policy)
+        computed_incentive = (
+            calculate_incentive_amount(eligible_amount=purchase.net_amount, policy=policy)
+            if policy_active
+            else None
+        )
         db.add(
             Incentive(
                 event_id=event.id,
@@ -128,8 +139,8 @@ def apply_purchase_attribution(
                 employee_id=inv.inviting_employee_id,
                 branch_id=inv.inviting_branch_id,
                 eligible_amount=purchase.net_amount,
-                calculated_incentive_amount=None,
-                status="policy_pending" if not (policy and policy.is_calculation_enabled) else "pending_approval",
+                calculated_incentive_amount=computed_incentive,
+                status="pending_approval" if policy_active else "policy_pending",
             )
         )
 
@@ -165,9 +176,15 @@ def create_purchase_record(db: Session, *, payload: PurchaseCreate, user_id: int
         raise NotFoundException("Branch", payload.purchasing_branch_id)
 
     date_eligible = is_date_within_event(payload.invoice_date, event)
-    customer, match_reason, candidates = _match_customer_for_purchase(
-        db, payload.external_customer_id, payload.mobile_number_raw
-    )
+    if payload.customer_id is not None:
+        customer = db.get(Customer, payload.customer_id)
+        if not customer:
+            raise NotFoundException("Customer", payload.customer_id)
+        match_reason, candidates = "matched", [customer.id]
+    else:
+        customer, match_reason, candidates = _match_customer_for_purchase(
+            db, payload.external_customer_id, payload.mobile_number_raw
+        )
 
     if customer is None:
         recon_status = "needs_reconciliation"
@@ -182,9 +199,21 @@ def create_purchase_record(db: Session, *, payload: PurchaseCreate, user_id: int
         invoice_date=payload.invoice_date,
         purchasing_branch_id=branch.id,
         customer_id=customer.id if customer else None,
-        external_customer_id=payload.external_customer_id.strip() if payload.external_customer_id else None,
-        customer_name_raw=payload.customer_name_raw.strip() if payload.customer_name_raw else None,
-        mobile_number_raw=payload.mobile_number_raw.strip() if payload.mobile_number_raw else None,
+        external_customer_id=(
+            payload.external_customer_id.strip()
+            if payload.external_customer_id
+            else (customer.external_customer_id if customer else None)
+        ),
+        customer_name_raw=(
+            payload.customer_name_raw.strip()
+            if payload.customer_name_raw
+            else (customer.customer_name if customer else None)
+        ),
+        mobile_number_raw=(
+            payload.mobile_number_raw.strip()
+            if payload.mobile_number_raw
+            else (customer.mobile_number if customer else None)
+        ),
         total_amount=payload.total_amount,
         net_amount=payload.total_amount,
         gold_weight=payload.gold_weight,
@@ -194,52 +223,55 @@ def create_purchase_record(db: Session, *, payload: PurchaseCreate, user_id: int
         reconciliation_status=recon_status,
     )
     db.add(purchase)
-    db.flush()
-
-    for item in payload.items:
-        db.add(
-            PurchaseItem(
-                purchase_id=purchase.id,
-                item_description=item.item_description.strip(),
-                category=item.category,
-                quantity=item.quantity,
-                gross_weight=item.gross_weight,
-                net_weight=item.net_weight,
-                diamond_cts=item.diamond_cts,
-                item_amount=item.item_amount,
-                metadata_json=item.metadata_json,
+    try:
+        db.flush()
+        for item in payload.items:
+            db.add(
+                PurchaseItem(
+                    purchase_id=purchase.id,
+                    item_description=item.item_description.strip(),
+                    category=item.category,
+                    quantity=item.quantity,
+                    gross_weight=item.gross_weight,
+                    net_weight=item.net_weight,
+                    diamond_cts=item.diamond_cts,
+                    item_amount=item.item_amount,
+                    metadata_json=item.metadata_json,
+                )
             )
-        )
 
-    if customer is None:
-        db.add(
-            PurchaseReconciliationQueue(
-                purchase_id=purchase.id,
-                reason=match_reason,
-                candidate_customer_ids=candidates,
-                status="pending",
+        if customer is None:
+            db.add(
+                PurchaseReconciliationQueue(
+                    purchase_id=purchase.id,
+                    reason=match_reason,
+                    candidate_customer_ids=candidates,
+                    status="pending",
+                )
             )
-        )
-    else:
-        apply_purchase_attribution(
-            db, purchase=purchase, customer=customer, event=event, user_id=user_id
-        )
+        else:
+            apply_purchase_attribution(
+                db, purchase=purchase, customer=customer, event=event, user_id=user_id
+            )
 
-    log_audit(
-        db,
-        user_id=user_id,
-        action="purchase_recorded",
-        module="purchases",
-        entity_type="purchase",
-        entity_id=purchase.id,
-        details={
-            "invoice_number": purchase.invoice_number,
-            "invoice_date": str(purchase.invoice_date),
-            "is_event_date_eligible": date_eligible,
-            "reconciliation_status": purchase.reconciliation_status,
-        },
-    )
-    db.commit()
+        log_audit(
+            db,
+            user_id=user_id,
+            action="purchase_recorded",
+            module="purchases",
+            entity_type="purchase",
+            entity_id=purchase.id,
+            details={
+                "invoice_number": purchase.invoice_number,
+                "invoice_date": str(purchase.invoice_date),
+                "is_event_date_eligible": date_eligible,
+                "reconciliation_status": purchase.reconciliation_status,
+            },
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictException(f"Duplicate invoice number '{inv_no}': ERP invoice already recorded") from exc
     db.refresh(purchase)
     return purchase
 
@@ -252,17 +284,25 @@ def resolve_reconciliation_item(
     notes: Optional[str],
     user_id: int,
 ) -> PurchaseReconciliationQueue:
-    item = db.get(PurchaseReconciliationQueue, recon_id)
+    item = db.execute(
+        select(PurchaseReconciliationQueue)
+        .where(PurchaseReconciliationQueue.id == recon_id)
+        .with_for_update()
+    ).scalar_one_or_none()
     if not item:
         raise NotFoundException("PurchaseReconciliationQueue", recon_id)
     if item.status == "resolved":
-        raise BadRequestException("Reconciliation item is already resolved")
+        raise ConflictException("Reconciliation item is already resolved")
 
     customer = db.get(Customer, customer_id)
     if not customer:
         raise NotFoundException("Customer", customer_id)
 
-    purchase = db.get(Purchase, item.purchase_id)
+    purchase = db.execute(
+        select(Purchase).where(Purchase.id == item.purchase_id).with_for_update()
+    ).scalar_one_or_none()
+    if not purchase:
+        raise NotFoundException("Purchase", item.purchase_id)
     event = db.get(Event, purchase.event_id) if purchase.event_id else None
 
     item.status = "resolved"
@@ -286,7 +326,11 @@ def resolve_reconciliation_item(
         entity_id=purchase.id,
         details={"customer_id": customer.id, "notes": notes},
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictException("Reconciliation item was already resolved concurrently") from exc
     db.refresh(item)
     return item
 
@@ -298,10 +342,14 @@ def record_purchase_adjustment(
     payload: PurchaseAdjustmentCreate,
     user_id: int,
 ) -> PurchaseAdjustment:
-    purchase = db.get(Purchase, purchase_id)
+    purchase = db.execute(
+        select(Purchase).where(Purchase.id == purchase_id).with_for_update()
+    ).scalar_one_or_none()
     if not purchase:
         raise NotFoundException("Purchase", purchase_id)
 
+    if purchase.net_amount <= Decimal("0.00"):
+        raise BadRequestException("Purchase net amount is already 0.00; no further adjustments can be applied")
     if payload.adjustment_amount > purchase.net_amount:
         raise BadRequestException(
             f"Adjustment amount ({payload.adjustment_amount}) exceeds remaining net purchase amount ({purchase.net_amount})"
@@ -323,8 +371,11 @@ def record_purchase_adjustment(
     if new_net == Decimal("0.00") or payload.adjustment_type == "cancellation":
         purchase.reconciliation_status = "adjusted"
 
+    incentive_audit = None
     attr = db.execute(
-        select(PurchaseAttribution).where(PurchaseAttribution.purchase_id == purchase.id)
+        select(PurchaseAttribution)
+        .where(PurchaseAttribution.purchase_id == purchase.id)
+        .with_for_update()
     ).scalar_one_or_none()
     if attr:
         if new_net == Decimal("0.00") or payload.adjustment_type == "cancellation":
@@ -333,16 +384,62 @@ def record_purchase_adjustment(
                 f"{attr.attribution_notes or ''} | Reversed via {payload.adjustment_type}: {payload.reason}".strip(" |")
             )
         inc = db.execute(
-            select(Incentive).where(Incentive.purchase_attribution_id == attr.id)
+            select(Incentive)
+            .where(Incentive.purchase_attribution_id == attr.id)
+            .with_for_update()
         ).scalar_one_or_none()
         if inc:
+            prev_status = inc.status
+            prev_eligible = inc.eligible_amount
+            prev_calc = inc.calculated_incentive_amount
             inc.eligible_amount = new_net
+            policy = db.get(IncentivePolicy, inc.policy_id) if inc.policy_id else None
+            policy_active = is_policy_calculation_active(policy)
             if new_net == Decimal("0.00") or payload.adjustment_type == "cancellation":
                 inc.status = "cancelled"
+                if policy_active:
+                    inc.calculated_incentive_amount = Decimal("0.00")
             else:
                 inc.status = "adjusted"
+                if policy_active:
+                    inc.calculated_incentive_amount = calculate_incentive_amount(
+                        eligible_amount=new_net,
+                        policy=policy,
+                    )
+
+            db.add(
+                IncentiveApproval(
+                    incentive_id=inc.id,
+                    action=f"adjustment_{payload.adjustment_type}",
+                    approved_by_user_id=user_id,
+                    remarks=(
+                        f"Status '{prev_status}' -> '{inc.status}'; eligible {prev_eligible} -> {inc.eligible_amount}; "
+                        f"incentive {prev_calc} -> {inc.calculated_incentive_amount}; reason: {payload.reason.strip()}"
+                    ),
+                )
+            )
+            incentive_audit = {
+                "incentive_id": inc.id,
+                "previous_status": prev_status,
+                "new_status": inc.status,
+                "previous_eligible_amount": str(prev_eligible),
+                "new_eligible_amount": str(inc.eligible_amount),
+                "previous_calculated_amount": str(prev_calc) if prev_calc is not None else None,
+                "new_calculated_amount": (
+                    str(inc.calculated_incentive_amount) if inc.calculated_incentive_amount is not None else None
+                ),
+            }
 
     db.flush()
+    audit_details = {
+        "purchase_id": purchase.id,
+        "adjustment_type": payload.adjustment_type,
+        "adjustment_amount": str(payload.adjustment_amount),
+        "remaining_net_amount": str(new_net),
+    }
+    if incentive_audit:
+        audit_details["incentive_adjustment"] = incentive_audit
+
     log_audit(
         db,
         user_id=user_id,
@@ -350,12 +447,7 @@ def record_purchase_adjustment(
         module="purchases",
         entity_type="purchase_adjustment",
         entity_id=adj.id,
-        details={
-            "purchase_id": purchase.id,
-            "adjustment_type": payload.adjustment_type,
-            "adjustment_amount": str(payload.adjustment_amount),
-            "remaining_net_amount": str(new_net),
-        },
+        details=audit_details,
     )
     db.commit()
     db.refresh(adj)

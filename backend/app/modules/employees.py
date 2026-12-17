@@ -3,6 +3,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.deps import (
@@ -128,28 +129,32 @@ def create_employee(
         is_active=payload.is_active,
     )
     db.add(emp)
-    db.flush()
+    try:
+        db.flush()
 
-    if payload.current_branch_id is not None:
-        db.add(
-            EmployeeBranchHistory(
-                employee_id=emp.id,
-                branch_id=payload.current_branch_id,
-                effective_from=date.today(),
-                transfer_reason="Initial employee onboarding",
+        if payload.current_branch_id is not None:
+            db.add(
+                EmployeeBranchHistory(
+                    employee_id=emp.id,
+                    branch_id=payload.current_branch_id,
+                    effective_from=date.today(),
+                    transfer_reason="Initial employee onboarding",
+                )
             )
-        )
 
-    log_audit(
-        db,
-        user_id=current.id,
-        action="employee_created",
-        module="employees",
-        entity_type="employee",
-        entity_id=emp.id,
-        details={"employee_code": emp.employee_code, "branch_id": emp.current_branch_id},
-    )
-    db.commit()
+        log_audit(
+            db,
+            user_id=current.id,
+            action="employee_created",
+            module="employees",
+            entity_type="employee",
+            entity_id=emp.id,
+            details={"employee_code": emp.employee_code, "branch_id": emp.current_branch_id},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictException(f"Employee code '{code}' already exists") from exc
 
     created = db.execute(
         select(Employee)

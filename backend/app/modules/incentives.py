@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.deps import (
@@ -26,6 +26,11 @@ from app.schemas.sales import (
     IncentivePolicyUpdate,
 )
 from app.services.audit_service import log_audit
+from app.services.incentive_engine_service import (
+    calculate_incentive_amount,
+    is_policy_calculation_active,
+    validate_formula_config,
+)
 
 router = APIRouter(prefix="/incentives", tags=["Incentives"])
 
@@ -87,10 +92,12 @@ def update_incentive_policy(
 
     if payload.is_calculation_enabled is True:
         cfg = payload.formula_config if payload.formula_config is not None else policy.formula_config
-        if not cfg.get("formula_defined"):
-            raise BadRequestException(
-                "Cannot enable incentive calculation without an approved formula definition (formula_defined=true)"
-            )
+        validate_formula_config(cfg)
+        effective_status = payload.status if payload.status is not None else policy.status
+        if effective_status != "active":
+            raise BadRequestException("Policy status must be 'active' to enable incentive calculation")
+    elif payload.formula_config is not None and payload.formula_config.get("formula_defined"):
+        validate_formula_config(payload.formula_config)
 
     if payload.policy_name is not None:
         policy.policy_name = payload.policy_name.strip()
@@ -208,3 +215,57 @@ def approve_or_reject_incentive(
         .scalar_one()
     )
     return _to_incentive_out(refreshed)
+
+
+@router.post("/recalculate")
+def recalculate_event_incentives(
+    event_id: Optional[int] = Query(None),
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    """
+    Recompute eligible incentives strictly when management has activated and enabled an approved policy.
+    Remains disabled and returns 400 while the incentive formula is pending approval.
+    Never silently overwrites already-approved or cancelled incentives.
+    """
+    policy_stmt = select(IncentivePolicy).order_by(IncentivePolicy.event_id.is_(None), IncentivePolicy.id.desc())
+    if event_id is not None:
+        policy_stmt = policy_stmt.where(
+            or_(IncentivePolicy.event_id == event_id, IncentivePolicy.event_id.is_(None))
+        )
+    policy = db.execute(policy_stmt).scalars().first()
+
+    if not is_policy_calculation_active(policy):
+        raise BadRequestException(
+            "Incentive calculation is disabled until management approves and activates an official incentive formula"
+        )
+
+    assert policy is not None
+    target_event_id = event_id if event_id is not None else policy.event_id
+    inc_stmt = select(Incentive).where(Incentive.status.notin_(["cancelled", "approved"]))
+    if target_event_id is not None:
+        inc_stmt = inc_stmt.where(Incentive.event_id == target_event_id)
+
+    rows = db.execute(inc_stmt).scalars().all()
+    updated_count = 0
+    for inc in rows:
+        inc.policy_id = policy.id
+        inc.calculated_incentive_amount = calculate_incentive_amount(
+            eligible_amount=inc.eligible_amount,
+            policy=policy,
+        )
+        if inc.status in ("policy_pending", "adjusted"):
+            inc.status = "pending_approval"
+        updated_count += 1
+
+    log_audit(
+        db,
+        user_id=current.id,
+        action="incentives_recalculated",
+        module="incentives",
+        entity_type="incentive_policy",
+        entity_id=policy.id,
+        details={"target_event_id": target_event_id, "updated_count": updated_count},
+    )
+    db.commit()
+    return {"policy_id": policy.id, "updated_count": updated_count, "status": "calculated"}

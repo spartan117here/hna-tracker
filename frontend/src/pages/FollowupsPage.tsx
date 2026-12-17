@@ -2,7 +2,8 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
-import type { FollowupRecord, FollowupType, Invitation, PaginatedResponse } from "../types/api";
+import { fetchPagedSearch } from "../utils/paginatedFetch";
+import type { FollowupRecord, FollowupType, Invitation } from "../types/api";
 import { AlertBanner, Card, EmptyState, PageHeader, StatusBadge, statusVariant } from "../components/UI";
 
 const RESPONSE_OPTIONS = ["No response", "Interested", "Confirmed", "Declined", "Follow-up needed"];
@@ -13,6 +14,7 @@ export const FollowupsPage: React.FC = () => {
   const [typeFilter, setTypeFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [showLogForm, setShowLogForm] = useState(false);
+  const [invSearch, setInvSearch] = useState("");
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   const [newFollowup, setNewFollowup] = useState({
@@ -39,8 +41,14 @@ export const FollowupsPage: React.FC = () => {
   });
 
   const invitationsQuery = useQuery({
-    queryKey: ["invitations-for-followup"],
-    queryFn: async () => (await apiClient.get<PaginatedResponse<Invitation>>("/invitations?page_size=200")).data,
+    queryKey: ["invitations-for-followup", invSearch.trim()],
+    enabled: showLogForm,
+    queryFn: async () =>
+      fetchPagedSearch<Invitation>("/invitations", {
+        search: invSearch,
+        page: 1,
+        pageSize: 100,
+      }),
   });
 
   const createMutation = useMutation({
@@ -102,12 +110,24 @@ export const FollowupsPage: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <div>
               <label className="block text-xs text-slate-600 mb-1">Customer *</label>
+              <input
+                placeholder="Search invited customer..."
+                value={invSearch}
+                onChange={(e) => setInvSearch(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-1.5 mb-1.5 text-xs border border-slate-300 rounded-md bg-white"
+              />
               <select
                 value={newFollowup.invitation_id}
                 onChange={(e) => setNewFollowup({ ...newFollowup, invitation_id: e.target.value })}
                 className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-md bg-white"
               >
-                <option value="">Select Customer</option>
+                <option value="">
+                  Select Customer ({invitationsQuery.data?.items.length || 0}
+                  {(invitationsQuery.data?.total || 0) > (invitationsQuery.data?.items.length || 0)
+                    ? ` of ${invitationsQuery.data?.total}`
+                    : ""}
+                  )
+                </option>
                 {invitationsQuery.data?.items.map((inv) => (
                   <option key={inv.id} value={inv.id}>
                     {inv.customer_name} {inv.mobile_number ? `(${inv.mobile_number})` : ""}

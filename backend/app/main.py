@@ -4,7 +4,9 @@ import sys
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import format_safe_db_diagnostics, get_settings
@@ -106,6 +108,13 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
     api_v1.include_router(settings_router.router)
 
     app.include_router(api_v1)
+
+    @app.exception_handler(IntegrityError)
+    async def handle_integrity_error(_request, _exc: IntegrityError):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": "A conflicting duplicate or relational integrity constraint occurred."},
+        )
 
     @app.get("/health", tags=["Health"])
     def health_check():
