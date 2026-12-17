@@ -53,6 +53,10 @@ def normalize_postgresql_url(raw_url: str) -> str:
         )
 
     username = parsed.username or ""
+    if not username:
+        raise ValueError("DATABASE_URL is missing PostgreSQL username.")
+    if not host:
+        raise ValueError("DATABASE_URL is missing PostgreSQL host.")
     if host.endswith(".pooler.supabase.com") and username == "postgres":
         raise ValueError(
             "Supabase Session Pooler requires username 'postgres.<project-ref>' (got 'postgres'). "
@@ -63,6 +67,20 @@ def normalize_postgresql_url(raw_url: str) -> str:
         parsed = parsed.update_query_dict({"sslmode": "require"})
 
     return parsed.render_as_string(hide_password=False)
+
+
+def extract_username_project_ref_info(username: str | None, expected_project_ref: str = "") -> tuple[bool, str]:
+    """Check whether a DB username carries a Supabase tenant project reference (e.g. postgres.<ref>)."""
+    uname = (username or "").strip()
+    if "." not in uname:
+        return False, "<none>"
+    _, tenant_ref = uname.split(".", 1)
+    tenant_ref = tenant_ref.strip()
+    if not tenant_ref:
+        return False, "<none>"
+    if expected_project_ref and tenant_ref != expected_project_ref.strip():
+        return False, tenant_ref
+    return True, tenant_ref
 
 
 def mask_database_url(raw_url: str) -> str:
@@ -76,23 +94,48 @@ def mask_database_url(raw_url: str) -> str:
         return "<invalid-url>"
 
 
-def format_safe_db_diagnostics(raw_url: str) -> str:
+def format_safe_db_diagnostics(
+    raw_url: str,
+    *,
+    source: str = "runtime",
+    cparams: dict | None = None,
+    expected_project_ref: str = "",
+) -> str:
     """Return log-safe PostgreSQL connection metadata without passwords or secrets."""
     cleaned = (raw_url or "").strip().strip("'\"")
-    if not cleaned:
-        return "driver=<unset> host=<unset> port=<unset> database=<unset> username=<unset>"
-    try:
-        parsed = make_url(cleaned)
-    except Exception:
-        return "driver=<unparseable> host=<unparseable>"
+    if not cleaned and not cparams:
+        return f"[{source}] driver=<unset> host=<unset> port=<unset> database=<unset> username=<unset> contains_project_ref=False"
 
-    sslmode = parsed.query.get("sslmode", "<default>") if parsed.query else "<default>"
+    parsed = None
+    if cleaned:
+        try:
+            parsed = make_url(cleaned)
+        except Exception:
+            if not cparams:
+                return f"[{source}] driver=<unparseable> host=<unparseable> contains_project_ref=False"
+
+    driver = parsed.drivername if parsed and parsed.drivername else "postgresql+psycopg2"
+    host = (cparams.get("host") if cparams else None) or (parsed.host if parsed else None) or "<unset>"
+    port = (cparams.get("port") if cparams else None) or (parsed.port if parsed else None) or "<default>"
+    database = (cparams.get("dbname") if cparams else None) or (parsed.database if parsed else None) or "<unset>"
+    username = (cparams.get("user") if cparams else None) or (parsed.username if parsed else None) or "<unset>"
+    sslmode = (
+        (cparams.get("sslmode") if cparams else None)
+        or (parsed.query.get("sslmode") if parsed and parsed.query else None)
+        or "<default>"
+    )
+    has_ref, tenant_ref = extract_username_project_ref_info(
+        None if username == "<unset>" else str(username),
+        expected_project_ref=expected_project_ref,
+    )
     return (
-        f"driver={parsed.drivername or '<unset>'} "
-        f"host={parsed.host or '<unset>'} "
-        f"port={parsed.port or '<default>'} "
-        f"database={parsed.database or '<unset>'} "
-        f"username={parsed.username or '<unset>'} "
+        f"[{source}] driver={driver} "
+        f"host={host} "
+        f"port={port} "
+        f"database={database} "
+        f"username={username} "
+        f"contains_project_ref={has_ref} "
+        f"project_ref={tenant_ref} "
         f"sslmode={sslmode}"
     )
 
@@ -122,6 +165,7 @@ class Settings(BaseSettings):
 
     # Never seed synthetic demo data unless explicitly enabled in a non-production environment
     SEED_DEMO_DATA: bool = False
+    EXPECTED_SUPABASE_PROJECT_REF: str = ""
 
     # Single shared login configuration
     SHARED_LOGIN_USERNAME: str = "HNA_TRACKER"
@@ -167,3 +211,8 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def get_runtime_database_url() -> str:
+    """Canonical PostgreSQL connection URI shared identically by Alembic and SQLAlchemy."""
+    return get_settings().normalized_database_url

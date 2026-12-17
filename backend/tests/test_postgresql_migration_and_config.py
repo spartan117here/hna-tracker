@@ -14,13 +14,14 @@ from sqlalchemy.pool import StaticPool
 from app.core.config import (
     Settings,
     format_safe_db_diagnostics,
+    get_runtime_database_url,
     get_settings,
     mask_database_url,
     normalize_postgresql_url,
 )
 from app.core.security import verify_password
 from app.database.base import Base
-from app.database.session import build_engine
+from app.database.session import attach_safe_connect_diagnostics, build_engine, get_engine, reset_engine
 from app.models.auth import User
 from app.models.customers import Customer, Invitation
 from app.models.organization import Employee
@@ -275,3 +276,102 @@ def test_health_endpoints_and_no_password_or_secret_exposure(client):
     assert "HNA_1234" not in body_text
     assert "SECRET_KEY" not in body_text
     assert "DATABASE_URL" not in body_text
+
+
+def test_session_pooler_username_special_password_consistency_and_safe_pre_connect_logs(monkeypatch, caplog, capsys):
+    """
+    Regression checks for Supabase Session Pooler compatibility:
+    - Username with tenant project reference remains unchanged.
+    - URL-encoded passwords containing %40, %25, %23 (etc.) round-trip cleanly to psycopg2.
+    - Alembic and SQLAlchemy application engine resolve the exact same normalized URL and username.
+    - Diagnostic logs emitted right before connection never expose password or secrets.
+    """
+    secret_pw_raw = "Supa@2026%Secret#99"
+    secret_pw_encoded = "Supa%402026%25Secret%2399"
+    render_secret_key = "prod-super-secret-jwt-key-must-never-appear-in-logs-2026"
+    raw_pooler_url = (
+        f"postgresql://postgres.dwxzfovprsnpiathtouo:{secret_pw_encoded}"
+        "@aws-1-eu-west-1.pooler.supabase.com:5432/postgres"
+    )
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("SECRET_KEY", render_secret_key)
+    monkeypatch.setenv("DATABASE_URL", raw_pooler_url)
+    monkeypatch.setenv("EXPECTED_SUPABASE_PROJECT_REF", "dwxzfovprsnpiathtouo")
+    get_settings.cache_clear()
+    reset_engine()
+
+    try:
+        # 1. Both Alembic helper and SQLAlchemy app engine get identical normalized URL & username
+        alembic_url = get_runtime_database_url()
+        app_engine = get_engine()
+        alembic_engine = create_engine(alembic_url)
+        attach_safe_connect_diagnostics(alembic_engine, source="alembic")
+
+        assert app_engine.url.username == "postgres.dwxzfovprsnpiathtouo"
+        assert alembic_engine.url.username == "postgres.dwxzfovprsnpiathtouo"
+        assert app_engine.url.render_as_string(hide_password=False) == alembic_url
+
+        # 2. Encoded special characters (%40, %25, %23) decode faithfully into psycopg2 kwargs
+        _, app_kwargs = app_engine.dialect.create_connect_args(app_engine.url)
+        _, alembic_kwargs = alembic_engine.dialect.create_connect_args(alembic_engine.url)
+        assert app_kwargs["user"] == "postgres.dwxzfovprsnpiathtouo"
+        assert alembic_kwargs["user"] == "postgres.dwxzfovprsnpiathtouo"
+        assert app_kwargs["password"] == secret_pw_raw
+        assert alembic_kwargs["password"] == secret_pw_raw
+        assert app_kwargs["host"] == "aws-1-eu-west-1.pooler.supabase.com"
+        assert app_kwargs["port"] == 5432
+        assert app_kwargs["dbname"] == "postgres"
+        assert app_kwargs["sslmode"] == "require"
+
+        # 3. Exercise real SQLAlchemy app engine AND Alembic online upgrade down to mocked psycopg2.connect
+        import logging
+        import psycopg2
+
+        captured_calls = []
+
+        def _mock_psycopg2_connect(*args, **kwargs):
+            captured_calls.append(kwargs)
+            raise RuntimeError("MOCK_ABORT_BEFORE_SOCKET")
+
+        monkeypatch.setattr(psycopg2, "connect", _mock_psycopg2_connect)
+
+        backend_dir = Path(__file__).resolve().parents[1]
+        alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+        alembic_cfg.set_main_option("script_location", str(backend_dir / "migrations"))
+
+        with caplog.at_level(logging.INFO):
+            with pytest.raises(RuntimeError, match="MOCK_ABORT_BEFORE_SOCKET"):
+                app_engine.connect()
+            with pytest.raises(RuntimeError, match="MOCK_ABORT_BEFORE_SOCKET"):
+                command.upgrade(alembic_cfg, "head")
+
+        assert len(captured_calls) == 2
+        for call_kw in captured_calls:
+            assert call_kw["user"] == "postgres.dwxzfovprsnpiathtouo"
+            assert call_kw["password"] == secret_pw_raw
+            assert call_kw["host"] == "aws-1-eu-west-1.pooler.supabase.com"
+            assert int(call_kw["port"]) == 5432
+            assert call_kw["dbname"] == "postgres"
+            assert call_kw["sslmode"] == "require"
+
+        captured_std = capsys.readouterr()
+        log_output = caplog.text + "\n" + captured_std.err + "\n" + captured_std.out
+        assert "username=postgres.dwxzfovprsnpiathtouo" in log_output
+        assert "host=aws-1-eu-west-1.pooler.supabase.com" in log_output
+        assert "port=5432" in log_output
+        assert "database=postgres" in log_output
+        assert "driver=postgresql+psycopg2" in log_output
+        assert "contains_project_ref=True" in log_output
+        assert "project_ref=dwxzfovprsnpiathtouo" in log_output
+        assert "[app:pre-connect]" in log_output
+        assert "[alembic:pre-connect]" in log_output
+
+        # Ensure zero credentials or full URL ever enter logs
+        assert secret_pw_raw not in log_output
+        assert secret_pw_encoded not in log_output
+        assert render_secret_key not in log_output
+        assert raw_pooler_url not in log_output
+    finally:
+        reset_engine()
+        get_settings.cache_clear()

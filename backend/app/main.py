@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import logging
+import sys
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,7 +8,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.core.config import format_safe_db_diagnostics, get_settings
-from app.database.session import get_db, get_engine, get_session_factory
+from app.database.session import _DynamicStderrHandler, get_db, get_engine, get_session_factory
 from app.modules import (
     attendance,
     auth,
@@ -28,7 +29,7 @@ from app.services.seed_service import seed_initial_data
 
 logger = logging.getLogger("hna.startup")
 if not logger.handlers:
-    _handler = logging.StreamHandler()
+    _handler = _DynamicStderrHandler()
     _handler.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
     logger.addHandler(_handler)
     logger.setLevel(logging.INFO)
@@ -41,15 +42,23 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
     async def lifespan(_app: FastAPI):
         if run_startup_seed:
             logger.info(
-                "Startup configuration -> env=%s db=(%s)",
+                "Startup configuration -> env=%s %s",
                 cfg.ENVIRONMENT,
-                format_safe_db_diagnostics(cfg.DATABASE_URL),
+                format_safe_db_diagnostics(
+                    cfg.DATABASE_URL,
+                    source="app:startup-raw",
+                    expected_project_ref=cfg.EXPECTED_SUPABASE_PROJECT_REF,
+                ),
             )
             cfg.validate_runtime()
             engine = get_engine()
             logger.info(
                 "Normalized PostgreSQL engine ready -> %s",
-                format_safe_db_diagnostics(cfg.normalized_database_url),
+                format_safe_db_diagnostics(
+                    cfg.normalized_database_url,
+                    source="app:startup-normalized",
+                    expected_project_ref=cfg.EXPECTED_SUPABASE_PROJECT_REF,
+                ),
             )
             schema_inspector = inspect(engine)
             if not schema_inspector.has_table("branches") or not schema_inspector.has_table("alembic_version"):
