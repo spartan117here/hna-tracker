@@ -91,7 +91,8 @@ def get_current_user(
     )
     settings = get_settings()
     user = db.execute(stmt).unique().scalar_one_or_none()
-    if not user or not user.is_active or user.username != settings.SHARED_LOGIN_USERNAME:
+    expected_username = settings.SHARED_LOGIN_USERNAME.strip().upper()
+    if not user or not user.is_active or user.username.upper() != expected_username:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account is inactive or no longer exists",

@@ -38,3 +38,38 @@ export function extractErrorMessage(err: unknown): string {
   }
   return err instanceof Error ? err.message : "Unexpected error";
 }
+
+export function extractLoginError(err: unknown): { title: string; message: string } {
+  if (axios.isAxiosError(err)) {
+    if (!err.response) {
+      return {
+        title: "Connection Error",
+        message:
+          "Unable to reach the HNA Tracker backend server. Check your internet connection, API URL (VITE_API_BASE_URL), or CORS settings.",
+      };
+    }
+    const status = err.response.status;
+    if (status === 401) {
+      return { title: "Invalid Credentials", message: extractErrorMessage(err) };
+    }
+    if (status === 422) {
+      return { title: "Invalid Input", message: extractErrorMessage(err) };
+    }
+    if (status === 429) {
+      return { title: "Too Many Attempts", message: extractErrorMessage(err) };
+    }
+    if (status === 404) {
+      return {
+        title: "API Endpoint Not Found",
+        message: "Login endpoint was not found. Verify VITE_API_BASE_URL includes '/api/v1'.",
+      };
+    }
+    if (status >= 500) {
+      return {
+        title: "Server Error",
+        message: "The server encountered a backend or database error during sign-in. Please try again shortly.",
+      };
+    }
+  }
+  return { title: "Sign-In Error", message: extractErrorMessage(err) };
+}

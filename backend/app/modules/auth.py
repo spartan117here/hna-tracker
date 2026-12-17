@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import get_settings
@@ -56,8 +56,9 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         window_seconds=settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS,
     )
 
+    expected_username = settings.SHARED_LOGIN_USERNAME.strip()
     entered_username = payload.username.strip()
-    if entered_username != settings.SHARED_LOGIN_USERNAME:
+    if entered_username.upper() != expected_username.upper():
         login_rate_limiter.record_failure(request, settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -71,7 +72,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             joinedload(User.branch),
             joinedload(User.employee),
         )
-        .where(User.username == settings.SHARED_LOGIN_USERNAME)
+        .where(func.upper(User.username) == expected_username.upper())
     )
     user = db.execute(stmt).unique().scalar_one_or_none()
     if not user or not user.is_active or not verify_password(payload.password, user.hashed_password):

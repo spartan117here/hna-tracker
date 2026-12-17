@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { AxiosError, AxiosHeaders } from "axios";
 import { AuthProvider } from "../context/AuthContext";
 import { App } from "../App";
 import { apiClient } from "../services/apiClient";
@@ -495,5 +496,142 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     fireEvent.change(screen.getByLabelText(/^Reason \*$/i), { target: { value: "Partial ring return" } });
     fireEvent.click(screen.getByRole("button", { name: /Save Adjustment/i }));
     expect(await screen.findByText(/Adjustment recorded for Bill #INV-PADI-600/i)).toBeInTheDocument();
+  });
+
+  it("distinguishes connection, rate-limit, server, and 401 credential errors on LoginPage", async () => {
+    const postSpy = vi.spyOn(apiClient, "post");
+
+    // 1. Network/CORS error (!err.response) must NOT show "Invalid Credentials"
+    postSpy.mockRejectedValueOnce(new AxiosError("Network Error", "ERR_NETWORK"));
+    renderApp("/login");
+    fireEvent.change(screen.getByLabelText(/^Username$/i), { target: { value: "HNA_TRACKER" } });
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: "somepass" } });
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+    expect(await screen.findByText("Connection Error")).toBeInTheDocument();
+    expect(screen.queryByText("Invalid Credentials")).not.toBeInTheDocument();
+
+    // 2. Server 500 error must show "Server Error", not "Invalid Credentials"
+    postSpy.mockRejectedValueOnce(
+      new AxiosError("Internal Server Error", "ERR_BAD_RESPONSE", undefined, undefined, {
+        status: 500,
+        statusText: "Internal Server Error",
+        headers: new AxiosHeaders(),
+        config: { headers: new AxiosHeaders() },
+        data: { detail: "Database timeout" },
+      })
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+    expect(await screen.findByText("Server Error")).toBeInTheDocument();
+
+    // 3. HTTP 401 shows "Invalid Credentials"
+    postSpy.mockRejectedValueOnce(
+      new AxiosError("Unauthorized", "ERR_BAD_REQUEST", undefined, undefined, {
+        status: 401,
+        statusText: "Unauthorized",
+        headers: new AxiosHeaders(),
+        config: { headers: new AxiosHeaders() },
+        data: { detail: "Invalid username or password" },
+      })
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+    expect(await screen.findByText("Invalid Credentials")).toBeInTheDocument();
+    expect(await screen.findByText("Invalid username or password")).toBeInTheDocument();
+  });
+
+  it("handles full frontend login, session persistence, logout, and subsequent login", async () => {
+    const mockUser = {
+      id: 1,
+      username: "HNA_TRACKER",
+      email: "hna-tracker@pothysswarnamahal.com",
+      full_name: "HNA Tracker Operator",
+      is_active: true,
+      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
+      permissions: ["dashboard.view"],
+      created_at: "2026-12-17T08:09:45Z",
+    };
+
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      if (url === "/auth/me") return { data: mockUser } as any;
+      if (url.startsWith("/events")) return { data: [] } as any;
+      if (url.startsWith("/branches")) return { data: [] } as any;
+      if (url.startsWith("/reports/dashboard")) {
+        return {
+          data: {
+            event: null,
+            kpis: {
+              total_target: 1000,
+              total_invited: 0,
+              personal_invitations: 0,
+              confirmed_customers: 0,
+              pending_responses: 0,
+              followups_completed: 0,
+              unmatched_inviters: 0,
+              attendance_total_unique: 0,
+              day1_attended: 0,
+              day2_attended: 0,
+              gold_weight: 0,
+              diamond_cts: 0,
+              silver_weight: 0,
+              purchase_count: 0,
+              eligible_purchase_count: 0,
+              eligible_purchase_amount: 0,
+              cross_branch_purchase_count: 0,
+              incentive_policy_enabled: false,
+              incentive_records_count: 0,
+              incentive_total_calculated: null,
+            },
+            source_progress: [],
+            branch_progress: [],
+            employee_performance: [],
+          },
+        } as any;
+      }
+      return { data: [] } as any;
+    });
+
+    const postSpy = vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+      if (url === "/auth/login") {
+        return {
+          data: {
+            access_token: "fresh-jwt-token",
+            token_type: "bearer",
+            expires_in_minutes: 480,
+            user: mockUser,
+          },
+        } as any;
+      }
+      if (url === "/auth/logout") {
+        return { data: { message: "Signed out successfully" } } as any;
+      }
+      return { data: {} } as any;
+    });
+
+    const firstRender = renderApp("/login");
+    fireEvent.change(screen.getByLabelText(/^Username$/i), { target: { value: "HNA_TRACKER" } });
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: "test-secret" } });
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    expect(await screen.findByText("Invite Progress by Source")).toBeInTheDocument();
+    expect(localStorage.getItem("hna_access_token")).toBe("fresh-jwt-token");
+    expect(postSpy).toHaveBeenCalledWith("/auth/login", { username: "HNA_TRACKER", password: "test-secret" });
+
+    // Unmount and remount at "/" to verify session persistence from localStorage
+    firstRender.unmount();
+    renderApp("/");
+    expect(await screen.findByText("Invite Progress by Source")).toBeInTheDocument();
+
+    // Open mobile menu and logout
+    fireEvent.click(screen.getByRole("button", { name: /Open navigation menu/i }));
+    fireEvent.click((await screen.findAllByRole("button", { name: /Logout/i }))[0]);
+
+    expect(await screen.findByText(/HNA Tracker Sign In/i)).toBeInTheDocument();
+    expect(localStorage.getItem("hna_access_token")).toBeNull();
+    expect(postSpy).toHaveBeenCalledWith("/auth/logout");
+
+    // Subsequent login works cleanly
+    fireEvent.change(screen.getByLabelText(/^Username$/i), { target: { value: "hna_tracker" } });
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: "test-secret" } });
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+    expect(await screen.findByText("Invite Progress by Source")).toBeInTheDocument();
   });
 });

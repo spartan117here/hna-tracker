@@ -5,7 +5,7 @@ import { z } from "zod";
 import { Eye, EyeOff, Gem, Loader2 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
-import { extractErrorMessage } from "../services/apiClient";
+import { extractLoginError } from "../services/apiClient";
 import { AlertBanner } from "../components/UI";
 
 const loginSchema = z.object({
@@ -18,7 +18,7 @@ type LoginFormValues = z.infer<typeof loginSchema>;
 export const LoginPage: React.FC = () => {
   const { login } = useAuth();
   const navigate = useNavigate();
-  const [serverError, setServerError] = useState<string | null>(null);
+  const [serverError, setServerError] = useState<{ title: string; message: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
 
   const {
@@ -35,7 +35,7 @@ export const LoginPage: React.FC = () => {
       await login(values.username, values.password);
       navigate("/");
     } catch (err) {
-      setServerError(extractErrorMessage(err));
+      setServerError(extractLoginError(err));
     }
   };
 
@@ -80,8 +80,8 @@ export const LoginPage: React.FC = () => {
 
           {serverError && (
             <div className="mb-4">
-              <AlertBanner type="error" title="Invalid Credentials">
-                {serverError}
+              <AlertBanner type="error" title={serverError.title}>
+                {serverError.message}
               </AlertBanner>
             </div>
           )}
