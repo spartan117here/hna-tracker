@@ -92,6 +92,7 @@ class InvitationBriefOut(BaseModel):
     invitation_status: str
     match_status: str
     is_personal_invitation: bool
+    is_active: bool = True
     attendance_records: List[AttendanceOut] = []
     followups: List[FollowupOut] = []
 
@@ -127,6 +128,9 @@ class CustomerOut(BaseModel):
     diamond_cts: Decimal
     silver_weight: Decimal
     notes: Optional[str] = None
+    is_active: bool = True
+    sheet_sync_status: Optional[str] = None
+    last_synced_at: Optional[datetime] = None
     invitations: List[InvitationBriefOut] = []
     created_at: datetime
     updated_at: datetime
@@ -175,6 +179,8 @@ class InvitationOut(BaseModel):
     invitation_status: str
     match_status: str
     is_personal_invitation: bool
+    is_active: bool = True
+    last_synced_at: Optional[datetime] = None
     attendance_records: List[AttendanceOut] = []
     created_at: datetime
     updated_at: datetime

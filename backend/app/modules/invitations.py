@@ -30,6 +30,7 @@ from app.schemas.customers import (
 )
 from app.services.audit_service import log_audit
 from app.services.employee_matching_service import normalize_employee_name
+from app.services.google_sheets_sync_service import mark_entity_manually_protected
 
 router = APIRouter(prefix="/invitations", tags=["Invitations"])
 
@@ -56,6 +57,8 @@ def _to_invitation_out(inv: Invitation) -> InvitationOut:
         invitation_status=inv.invitation_status,
         match_status=inv.match_status,
         is_personal_invitation=inv.is_personal_invitation,
+        is_active=inv.is_active,
+        last_synced_at=inv.last_synced_at,
         attendance_records=[AttendanceOut.model_validate(a) for a in inv.attendance_records],
         created_at=inv.created_at,
         updated_at=inv.updated_at,
@@ -234,6 +237,7 @@ def update_invitation(
         entity_id=inv.id,
         details=payload.model_dump(exclude_none=True),
     )
+    mark_entity_manually_protected(db, "guest_tracker", inv.customer_id)
     db.commit()
 
     refreshed = (
@@ -306,6 +310,7 @@ def resolve_employee_mismatch(
             "resolved_branch_id": inv.inviting_branch_id,
         },
     )
+    mark_entity_manually_protected(db, "guest_tracker", inv.customer_id)
     db.commit()
 
     refreshed = (

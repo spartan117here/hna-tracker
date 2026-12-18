@@ -25,6 +25,7 @@ from app.schemas.sales import (
     PurchaseOut,
     ReconciliationResolveRequest,
 )
+from app.services.google_sheets_sync_service import mark_entity_manually_protected
 from app.services.purchase_attribution_service import (
     create_purchase_record,
     record_purchase_adjustment,
@@ -229,6 +230,8 @@ def resolve_reconciliation(
         notes=payload.notes,
         user_id=current.id,
     )
+    mark_entity_manually_protected(db, "purchases", item.purchase_id)
+    db.commit()
     return {"id": item.id, "status": item.status, "resolved_customer_id": item.resolved_customer_id}
 
 

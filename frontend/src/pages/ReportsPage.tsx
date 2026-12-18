@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Download, FileSpreadsheet } from "lucide-react";
+import { Download, FileSpreadsheet, RefreshCw } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
 import { AlertBanner, Card, EmptyState, PageHeader } from "../components/UI";
 
@@ -54,6 +54,13 @@ export const ReportsPage: React.FC = () => {
           <div className="grid grid-cols-2 sm:flex gap-2 w-full sm:w-auto">
             <button
               type="button"
+              onClick={() => reportQuery.refetch()}
+              className="col-span-2 sm:col-span-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-white border border-slate-300 text-navy-900 rounded-md hover:bg-slate-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reportQuery.isFetching ? "animate-spin" : ""}`} /> Refresh
+            </button>
+            <button
+              type="button"
               onClick={() => handleDownload("csv")}
               className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-white border border-slate-300 text-navy-900 rounded-md hover:bg-slate-50"
             >
@@ -95,7 +102,13 @@ export const ReportsPage: React.FC = () => {
           <span className="text-xs text-slate-500">{rows.length} records</span>
         </div>
 
-        {rows.length === 0 ? (
+        {reportQuery.isError ? (
+          <AlertBanner type="error" title="Could Not Load Report">
+            {extractErrorMessage(reportQuery.error)}
+          </AlertBanner>
+        ) : reportQuery.isLoading ? (
+          <div className="h-40 bg-slate-100 rounded-lg animate-pulse" />
+        ) : rows.length === 0 ? (
           <EmptyState title="No data available" description="No records found for this report yet." />
         ) : (
           <>

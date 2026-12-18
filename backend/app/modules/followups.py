@@ -28,6 +28,7 @@ from app.schemas.customers import (
     FollowupTypeUpdate,
 )
 from app.services.audit_service import log_audit
+from app.services.google_sheets_sync_service import mark_entity_manually_protected
 
 router = APIRouter(prefix="/followups", tags=["Follow-ups"])
 
@@ -212,6 +213,7 @@ def create_followup(
         entity_id=f.id,
         details={"invitation_id": inv.id, "followup_type": ft.name, "response_status": f.response_status},
     )
+    mark_entity_manually_protected(db, "guest_tracker", inv.customer_id)
     db.commit()
     db.refresh(f)
     emp = db.get(Employee, f.employee_id) if f.employee_id else None

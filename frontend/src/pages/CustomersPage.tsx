@@ -1,8 +1,9 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Edit3, Eye, Plus, Search } from "lucide-react";
+import { Edit3, Eye, Plus, RefreshCw, Search } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
 import type { Customer, PaginatedResponse, Purchase } from "../types/api";
+import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
 import { AlertBanner, Card, EmptyState, MobileModal, PageHeader, StatusBadge, formatINR, statusVariant } from "../components/UI";
 
 const CATEGORIES = [
@@ -18,6 +19,7 @@ export const CustomersPage: React.FC = () => {
 
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
+  const [page, setPage] = useState(1);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [editForm, setEditForm] = useState({
@@ -43,9 +45,9 @@ export const CustomersPage: React.FC = () => {
   });
 
   const customersQuery = useQuery({
-    queryKey: ["customers", search, categoryFilter],
+    queryKey: ["customers", search, categoryFilter, page],
     queryFn: async () => {
-      const params = new URLSearchParams({ page_size: "100" });
+      const params = new URLSearchParams({ page: String(page), page_size: "50" });
       if (search.trim()) params.set("search", search.trim());
       if (categoryFilter) params.set("customer_category", categoryFilter);
       return (await apiClient.get<PaginatedResponse<Customer>>(`/customers?${params.toString()}`)).data;
@@ -62,7 +64,7 @@ export const CustomersPage: React.FC = () => {
   const createMutation = useMutation({
     mutationFn: async () => (await apiClient.post<Customer>("/customers", newCust)).data,
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["customers"] });
+      invalidateHnaOperationalQueries(qc);
       setShowAdd(false);
       setNewCust({
         customer_name: "",
@@ -83,7 +85,7 @@ export const CustomersPage: React.FC = () => {
       return (await apiClient.patch<Customer>(`/customers/${selectedCustomer.id}`, editForm)).data;
     },
     onSuccess: (updated) => {
-      qc.invalidateQueries({ queryKey: ["customers"] });
+      invalidateHnaOperationalQueries(qc);
       setSelectedCustomer(updated);
       setIsEditing(false);
       setFeedback({ type: "success", text: "Customer details updated." });
@@ -111,13 +113,22 @@ export const CustomersPage: React.FC = () => {
         title="Customers"
         subtitle="Search customers, view event details, or update contact information"
         actions={
-          <button
-            type="button"
-            onClick={() => setShowAdd((v) => !v)}
-            className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md"
-          >
-            <Plus className="w-4 h-4" /> Add Customer
-          </button>
+          <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => customersQuery.refetch()}
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${customersQuery.isFetching ? "animate-spin" : ""}`} /> Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAdd((v) => !v)}
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md"
+            >
+              <Plus className="w-4 h-4" /> Add Customer
+            </button>
+          </div>
         }
       />
 
@@ -204,13 +215,19 @@ export const CustomersPage: React.FC = () => {
             <input
               placeholder="Search by customer name or mobile number..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               className="w-full min-h-[44px] pl-9 pr-3 py-2 border border-slate-300 rounded-md"
             />
           </div>
           <select
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
+            onChange={(e) => {
+              setCategoryFilter(e.target.value);
+              setPage(1);
+            }}
             className="w-full sm:w-56 min-h-[44px] px-3 py-2 border border-slate-300 rounded-md bg-white"
           >
             <option value="">All Categories</option>
@@ -222,13 +239,24 @@ export const CustomersPage: React.FC = () => {
           </select>
         </div>
 
-        {customersQuery.data?.items.length === 0 ? (
+        {customersQuery.isError ? (
+          <AlertBanner type="error" title="Could Not Load Customers">
+            {extractErrorMessage(customersQuery.error)}
+          </AlertBanner>
+        ) : customersQuery.isLoading ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {[1, 2, 3, 4].map((i) => (
+              <div key={i} className="h-36 bg-slate-100 rounded-lg animate-pulse" />
+            ))}
+          </div>
+        ) : customersQuery.data?.items.length === 0 ? (
           <EmptyState
             title="No customers found"
-            description="Try a different search or add a new customer above."
+            description="Try a different search, add a new customer above, or import an Excel tracker sheet."
           />
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {customersQuery.data?.items.map((c) => {
               const inv = c.invitations[0];
               return (
@@ -239,7 +267,10 @@ export const CustomersPage: React.FC = () => {
                         <div className="text-base font-semibold text-navy-900 break-words">{c.customer_name}</div>
                         <div className="text-xs text-slate-500 mt-0.5">{c.mobile_number || "No mobile number"}</div>
                       </div>
-                      {inv && <StatusBadge label={inv.invitation_status} variant={statusVariant(inv.invitation_status)} />}
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {c.is_active === false && <StatusBadge label="Inactive" variant="danger" />}
+                        {inv && <StatusBadge label={inv.invitation_status} variant={statusVariant(inv.invitation_status)} />}
+                      </div>
                     </div>
 
                     <div className="mt-3 grid grid-cols-2 gap-2 text-xs bg-white p-2.5 rounded border border-slate-100">
@@ -276,6 +307,33 @@ export const CustomersPage: React.FC = () => {
                 </div>
               );
             })}
+            </div>
+            {(customersQuery.data?.total_pages || 1) > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-slate-600">
+                <span>
+                  Page {customersQuery.data?.page || page} of {customersQuery.data?.total_pages || 1} (
+                  {customersQuery.data?.total ?? 0} total customers)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="min-h-[38px] px-3 py-1 border border-slate-300 rounded bg-white disabled:opacity-50"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={page >= (customersQuery.data?.total_pages || 1)}
+                    onClick={() => setPage((p) => p + 1)}
+                    className="min-h-[38px] px-3 py-1 border border-slate-300 rounded bg-white disabled:opacity-50"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </Card>

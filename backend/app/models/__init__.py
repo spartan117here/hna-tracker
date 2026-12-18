@@ -14,6 +14,7 @@ from app.models.sales import (
     PurchaseItem,
     PurchaseReconciliationQueue,
 )
+from app.models.sync import SheetRowState, SheetSyncRowLog, SheetSyncRun, SheetSyncSource
 from app.models.system import AuditLog, SystemSetting
 
 __all__ = [
@@ -43,6 +44,10 @@ __all__ = [
     "PurchaseReconciliationQueue",
     "Role",
     "RolePermission",
+    "SheetRowState",
+    "SheetSyncRowLog",
+    "SheetSyncRun",
+    "SheetSyncSource",
     "SystemSetting",
     "User",
     "UserRole",

@@ -4,13 +4,17 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   Award,
+  Check,
   Link2,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   ShoppingBag,
+  XCircle,
 } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
+import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
 import { fetchPagedSearch } from "../utils/paginatedFetch";
 import type {
   Branch,
@@ -165,12 +169,36 @@ export const PurchasesPage: React.FC = () => {
     return [...reconCustomers].sort((a, b) => Number(candidates.has(b.id)) - Number(candidates.has(a.id)));
   }, [reconCustomers, resolvingItem]);
 
+  const [incentiveFeedback, setIncentiveFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
   const invalidateAllPurchaseData = () => {
-    qc.invalidateQueries({ queryKey: ["purchases"] });
-    qc.invalidateQueries({ queryKey: ["purchases-reconciliation"] });
-    qc.invalidateQueries({ queryKey: ["incentives"] });
-    qc.invalidateQueries({ queryKey: ["dashboard"] });
+    invalidateHnaOperationalQueries(qc);
   };
+
+  const incentiveActionMutation = useMutation({
+    mutationFn: async ({ id, action }: { id: number; action: "approved" | "rejected" }) =>
+      (await apiClient.post(`/incentives/${id}/approve`, { action, remarks: `Updated in Purchases UI (${action})` })).data,
+    onSuccess: (_data, vars) => {
+      invalidateAllPurchaseData();
+      setIncentiveFeedback({
+        type: "success",
+        text: `Incentive record #${vars.id} marked ${vars.action}.`,
+      });
+    },
+    onError: (err) => setIncentiveFeedback({ type: "error", text: extractErrorMessage(err) }),
+  });
+
+  const recalculateMutation = useMutation({
+    mutationFn: async () => (await apiClient.post("/incentives/recalculate")).data,
+    onSuccess: (res: { updated_count?: number }) => {
+      invalidateAllPurchaseData();
+      setIncentiveFeedback({
+        type: "success",
+        text: `Recalculated ${res?.updated_count ?? 0} incentive record(s) under active policy.`,
+      });
+    },
+    onError: (err) => setIncentiveFeedback({ type: "error", text: extractErrorMessage(err) }),
+  });
 
   const resetPurchaseForm = () => {
     setInvoiceNumber("");
@@ -338,17 +366,33 @@ export const PurchasesPage: React.FC = () => {
         title="Purchases & Attribution"
         subtitle="Record showroom purchases, resolve unmatched bills, handle returns, and track cross-branch employee credit"
         actions={
-          <button
-            type="button"
-            onClick={() => {
-              setFeedback(null);
-              setShowAddForm((prev) => !prev);
-            }}
-            className="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md inline-flex items-center justify-center gap-2"
-          >
-            <Plus className="w-4 h-4" />
-            {showAddForm ? "Close Entry Form" : "Record Purchase"}
-          </button>
+          <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => {
+                purchasesQuery.refetch();
+                reconciliationQuery.refetch();
+                incentivesQuery.refetch();
+              }}
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 text-xs font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 inline-flex items-center justify-center gap-1.5"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${purchasesQuery.isFetching || reconciliationQuery.isFetching ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFeedback(null);
+                setShowAddForm((prev) => !prev);
+              }}
+              className="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md inline-flex items-center justify-center gap-2"
+            >
+              <Plus className="w-4 h-4" />
+              {showAddForm ? "Close Entry Form" : "Record Purchase"}
+            </button>
+          </div>
         }
       />
 
@@ -772,7 +816,17 @@ export const PurchasesPage: React.FC = () => {
           </label>
         </div>
 
-        {rows.length === 0 ? (
+        {purchasesQuery.isError ? (
+          <AlertBanner type="error" title="Could Not Load Purchases">
+            {extractErrorMessage(purchasesQuery.error)}
+          </AlertBanner>
+        ) : purchasesQuery.isLoading ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {[1, 2].map((i) => (
+              <div key={i} className="h-36 bg-slate-100 rounded-lg animate-pulse" />
+            ))}
+          </div>
+        ) : rows.length === 0 ? (
           <EmptyState
             icon={<ShoppingBag className="w-5 h-5" />}
             title="No purchases recorded"
@@ -885,8 +939,33 @@ export const PurchasesPage: React.FC = () => {
       <Card
         title="Incentives & Policy Status"
         subtitle="Attribution credits are tracked automatically; payout calculation activates only after management approves an official formula"
-        actions={<Award className="w-4 h-4 text-gold-600" />}
+        actions={
+          <div className="flex items-center gap-2">
+            {activePolicy?.is_calculation_enabled && (
+              <button
+                type="button"
+                disabled={recalculateMutation.isPending}
+                onClick={() => recalculateMutation.mutate()}
+                className="min-h-[36px] px-3 py-1 text-xs font-medium bg-navy-900 text-white rounded hover:bg-navy-800 disabled:opacity-50"
+              >
+                {recalculateMutation.isPending ? "Recalculating..." : "Recalculate"}
+              </button>
+            )}
+            <Award className="w-4 h-4 text-gold-600" />
+          </div>
+        }
       >
+        {incentiveFeedback && (
+          <div className="mb-3">
+            <AlertBanner
+              type={incentiveFeedback.type}
+              title={incentiveFeedback.type === "success" ? "Incentive Updated" : "Action Blocked"}
+            >
+              {incentiveFeedback.text}
+            </AlertBanner>
+          </div>
+        )}
+
         <div className="mb-4">
           {activePolicy?.is_calculation_enabled ? (
             <AlertBanner type="success" title={`Active Policy: ${activePolicy.policy_name}`}>
@@ -902,49 +981,83 @@ export const PurchasesPage: React.FC = () => {
           )}
         </div>
 
-        {incentiveRows.length === 0 ? (
+        {incentivesQuery.isError ? (
+          <AlertBanner type="error" title="Could Not Load Incentives">
+            {extractErrorMessage(incentivesQuery.error)}
+          </AlertBanner>
+        ) : incentiveRows.length === 0 ? (
           <p className="text-xs text-slate-500">
             No incentive attribution credits yet. Eligible event purchases automatically create attribution records here.
           </p>
         ) : (
           <div className="space-y-2.5">
-            {incentiveRows.map((inc) => (
-              <div
-                key={inc.id}
-                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 border border-slate-200 rounded-md bg-slate-50/60"
-              >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-navy-900">
-                      {inc.employee_name || `Employee #${inc.employee_id}`}
-                    </span>
-                    <StatusBadge
-                      label={inc.status.replace(/_/g, " ")}
-                      variant={statusVariant(inc.status)}
-                    />
+            {incentiveRows.map((inc) => {
+              const canAct = inc.status !== "cancelled" && inc.status !== "approved" && inc.status !== "rejected";
+              return (
+                <div
+                  key={inc.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 border border-slate-200 rounded-md bg-slate-50/60"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-navy-900">
+                        {inc.employee_name || `Employee #${inc.employee_id}`}
+                      </span>
+                      <StatusBadge
+                        label={inc.status.replace(/_/g, " ")}
+                        variant={statusVariant(inc.status)}
+                      />
+                    </div>
+                    <div className="text-xs text-slate-600 mt-0.5">
+                      {inc.branch_name || "Inviter Branch"}
+                      {inc.invoice_number ? ` · Bill #${inc.invoice_number}` : ""}
+                      {inc.customer_name ? ` · ${inc.customer_name}` : ""}
+                      {inc.is_cross_branch && inc.purchasing_branch_name
+                        ? ` · Purchased at ${inc.purchasing_branch_name}`
+                        : ""}
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-600 mt-0.5">
-                    {inc.branch_name || "Inviter Branch"}
-                    {inc.invoice_number ? ` · Bill #${inc.invoice_number}` : ""}
-                    {inc.customer_name ? ` · ${inc.customer_name}` : ""}
-                    {inc.is_cross_branch && inc.purchasing_branch_name
-                      ? ` · Purchased at ${inc.purchasing_branch_name}`
-                      : ""}
+                  <div className="flex flex-col sm:items-end gap-1.5 shrink-0">
+                    <div className="text-left sm:text-right">
+                      <div className="text-sm font-semibold text-navy-900 tabular-nums">
+                        Eligible: {formatINR(inc.eligible_amount)}
+                      </div>
+                      <div className="text-xs text-slate-500 tabular-nums">
+                        Incentive:{" "}
+                        {inc.calculated_incentive_amount != null
+                          ? formatINR(inc.calculated_incentive_amount)
+                          : "Pending formula"}
+                      </div>
+                    </div>
+                    {canAct && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!activePolicy?.is_calculation_enabled || incentiveActionMutation.isPending}
+                          title={
+                            activePolicy?.is_calculation_enabled
+                              ? "Approve incentive credit"
+                              : "Approval disabled until formula is approved"
+                          }
+                          onClick={() => incentiveActionMutation.mutate({ id: inc.id, action: "approved" })}
+                          className="min-h-[34px] px-2.5 py-1 text-xs font-medium bg-emerald-700 text-white rounded hover:bg-emerald-800 disabled:opacity-40 inline-flex items-center gap-1"
+                        >
+                          <Check className="w-3 h-3" /> Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={incentiveActionMutation.isPending}
+                          onClick={() => incentiveActionMutation.mutate({ id: inc.id, action: "rejected" })}
+                          className="min-h-[34px] px-2.5 py-1 text-xs font-medium border border-rose-300 text-rose-700 bg-white rounded hover:bg-rose-50 disabled:opacity-50 inline-flex items-center gap-1"
+                        >
+                          <XCircle className="w-3 h-3" /> Reject
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
-                <div className="text-left sm:text-right shrink-0">
-                  <div className="text-sm font-semibold text-navy-900 tabular-nums">
-                    Eligible: {formatINR(inc.eligible_amount)}
-                  </div>
-                  <div className="text-xs text-slate-500 tabular-nums">
-                    Incentive:{" "}
-                    {inc.calculated_incentive_amount != null
-                      ? formatINR(inc.calculated_incentive_amount)
-                      : "Pending formula"}
-                  </div>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>

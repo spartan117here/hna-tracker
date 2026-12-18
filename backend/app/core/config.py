@@ -174,6 +174,14 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
 
+    # Real-Time Google Sheets Synchronization (optional until spreadsheet & service account are configured)
+    GOOGLE_SHEETS_SYNC_ENABLED: bool = False
+    GOOGLE_SERVICE_ACCOUNT_JSON: str = ""
+    GOOGLE_SERVICE_ACCOUNT_FILE: str = ""
+    GOOGLE_SHEETS_WEBHOOK_SECRET: str = ""
+    GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS: int = 300
+    GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS: int = 15
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

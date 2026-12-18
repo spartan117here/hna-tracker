@@ -1,0 +1,317 @@
+import hashlib
+import hmac
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload
+
+from app.core.config import get_settings
+from app.core.deps import (
+    ROLE_ADMIN,
+    ROLE_AGM_AGS,
+    ROLE_BRANCH_MANAGER,
+    ROLE_SALESPERSON,
+    ROLE_SUPER_ADMIN,
+    CurrentUserContext,
+    require_roles,
+)
+from app.core.exceptions import NotFoundException
+from app.database.session import get_db
+from app.models.sync import SheetSyncRun, SheetSyncSource
+from app.schemas.sync import (
+    AppsScriptWebhookPayload,
+    LiveSyncRevisionOut,
+    SheetInspectRequest,
+    SheetSyncRunOut,
+    SheetSyncSourceCreate,
+    SheetSyncSourceOut,
+    SheetSyncSourceUpdate,
+)
+from app.services.audit_service import log_audit
+from app.services.google_sheets_client import get_google_sheets_client
+from app.services.google_sheets_sync_service import (
+    approve_and_execute_initial_sync,
+    create_sync_source,
+    get_live_sync_revision,
+    inspect_spreadsheet,
+    preview_initial_sync,
+    process_webhook_changes,
+    reconcile_source,
+    retry_failed_rows,
+)
+
+router = APIRouter(prefix="/sheets-sync", tags=["Google Sheets Sync"])
+
+
+def _verify_webhook_auth(
+    raw_body: bytes,
+    x_hna_webhook_secret: Optional[str],
+    x_hna_webhook_signature: Optional[str],
+) -> None:
+    expected = (get_settings().GOOGLE_SHEETS_WEBHOOK_SECRET or "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GOOGLE_SHEETS_WEBHOOK_SECRET is not configured on the backend.",
+        )
+    if x_hna_webhook_secret and hmac.compare_digest(x_hna_webhook_secret.strip(), expected):
+        return
+    if x_hna_webhook_signature:
+        computed = hmac.new(expected.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        sig_clean = x_hna_webhook_signature.strip().removeprefix("sha256=")
+        if hmac.compare_digest(sig_clean, computed):
+            return
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid Google Sheets webhook secret or signature.",
+    )
+
+
+@router.get("/status")
+def get_sync_status(
+    current: CurrentUserContext = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
+    ),
+    db: Session = Depends(get_db),
+):
+    cfg = get_settings()
+    client_status = get_google_sheets_client().get_configuration_status()
+    sources = db.execute(select(SheetSyncSource).order_by(SheetSyncSource.id)).scalars().all()
+    rev = get_live_sync_revision(db)
+    return {
+        **client_status,
+        **rev,
+        "reconcile_interval_seconds": cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS,
+        "poll_interval_seconds": cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS,
+        "sources": [SheetSyncSourceOut.model_validate(s) for s in sources],
+    }
+
+
+@router.get("/live-revision", response_model=LiveSyncRevisionOut)
+def live_revision(
+    current: CurrentUserContext = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
+    ),
+    db: Session = Depends(get_db),
+):
+    cfg = get_settings()
+    rev = get_live_sync_revision(db)
+    return LiveSyncRevisionOut(
+        **rev,
+        sync_enabled=bool(cfg.GOOGLE_SHEETS_SYNC_ENABLED),
+        poll_interval_seconds=max(5, cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS),
+    )
+
+
+@router.post("/inspect")
+def inspect_live_spreadsheet(
+    payload: SheetInspectRequest,
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+):
+    return inspect_spreadsheet(
+        spreadsheet_id=payload.spreadsheet_id,
+        worksheet_name=payload.worksheet_name,
+        entity_type=payload.entity_type,
+        header_row_index=payload.header_row_index,
+    )
+
+
+@router.get("/sources", response_model=List[SheetSyncSourceOut])
+def list_sync_sources(
+    current: CurrentUserContext = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
+    ),
+    db: Session = Depends(get_db),
+):
+    rows = db.execute(select(SheetSyncSource).order_by(SheetSyncSource.id.desc())).scalars().all()
+    return [SheetSyncSourceOut.model_validate(r) for r in rows]
+
+
+@router.post("/sources", response_model=SheetSyncSourceOut, status_code=201)
+def register_sync_source(
+    payload: SheetSyncSourceCreate,
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    src = create_sync_source(
+        db,
+        name=payload.name,
+        event_id=payload.event_id,
+        spreadsheet_id=payload.spreadsheet_id,
+        worksheet_name=payload.worksheet_name,
+        entity_type=payload.entity_type,
+        header_row_index=payload.header_row_index,
+        data_start_row=payload.data_start_row,
+        column_mapping=payload.column_mapping,
+        sync_enabled=payload.sync_enabled,
+        conflict_policy=payload.conflict_policy,
+        deletion_policy=payload.deletion_policy,
+        user_id=current.id,
+    )
+    return SheetSyncSourceOut.model_validate(src)
+
+
+@router.patch("/sources/{source_id}", response_model=SheetSyncSourceOut)
+def update_sync_source(
+    source_id: int,
+    payload: SheetSyncSourceUpdate,
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    src = db.get(SheetSyncSource, source_id)
+    if not src:
+        raise NotFoundException("SheetSyncSource", source_id)
+
+    for field in (
+        "name",
+        "event_id",
+        "header_row_index",
+        "data_start_row",
+        "sync_enabled",
+        "conflict_policy",
+        "deletion_policy",
+    ):
+        val = getattr(payload, field)
+        if val is not None:
+            setattr(src, field, val.strip() if isinstance(val, str) else val)
+    if payload.column_mapping is not None:
+        src.column_mapping = {k: v for k, v in payload.column_mapping.items() if v is not None}
+
+    log_audit(
+        db,
+        user_id=current.id,
+        action="sheet_sync_source_updated",
+        module="sheets_sync",
+        entity_type="sheet_sync_source",
+        entity_id=src.id,
+    )
+    db.commit()
+    db.refresh(src)
+    return SheetSyncSourceOut.model_validate(src)
+
+
+@router.post("/sources/{source_id}/initial-preview", response_model=SheetSyncRunOut)
+def run_initial_preview(
+    source_id: int,
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    run = preview_initial_sync(db, source_id=source_id, user_id=current.id)
+    return SheetSyncRunOut.model_validate(run)
+
+
+@router.post("/sources/{source_id}/initial-approve", response_model=SheetSyncRunOut)
+def approve_initial_sync(
+    source_id: int,
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    run = approve_and_execute_initial_sync(db, source_id=source_id, user_id=current.id)
+    return SheetSyncRunOut.model_validate(run)
+
+
+@router.post("/sources/{source_id}/reconcile", response_model=SheetSyncRunOut)
+def manual_reconcile_source(
+    source_id: int,
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    run = reconcile_source(db, source_id=source_id, trigger_source="admin_ui", user_id=current.id)
+    return SheetSyncRunOut.model_validate(run)
+
+
+@router.post("/sources/{source_id}/retry-failed", response_model=SheetSyncRunOut)
+def retry_source_failures(
+    source_id: int,
+    current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    run = retry_failed_rows(db, source_id=source_id, user_id=current.id)
+    return SheetSyncRunOut.model_validate(run)
+
+
+@router.get("/sources/{source_id}/runs", response_model=List[SheetSyncRunOut])
+def list_source_runs(
+    source_id: int,
+    current: CurrentUserContext = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER)
+    ),
+    db: Session = Depends(get_db),
+):
+    runs = (
+        db.execute(
+            select(SheetSyncRun)
+            .where(SheetSyncRun.sync_source_id == source_id)
+            .order_by(SheetSyncRun.started_at.desc(), SheetSyncRun.id.desc())
+            .limit(30)
+        )
+        .scalars()
+        .all()
+    )
+    return [SheetSyncRunOut.model_validate(r) for r in runs]
+
+
+@router.get("/runs/{run_id}", response_model=SheetSyncRunOut)
+def get_sync_run(
+    run_id: int,
+    current: CurrentUserContext = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER)
+    ),
+    db: Session = Depends(get_db),
+):
+    run = db.execute(
+        select(SheetSyncRun).options(joinedload(SheetSyncRun.row_logs)).where(SheetSyncRun.id == run_id)
+    ).unique().scalar_one_or_none()
+    if not run:
+        raise NotFoundException("SheetSyncRun", run_id)
+    return SheetSyncRunOut.model_validate(run)
+
+
+@router.post("/webhook")
+async def apps_script_webhook(
+    request: Request,
+    x_hna_webhook_secret: Optional[str] = Header(None),
+    x_hna_webhook_signature: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    raw_body = await request.body()
+    _verify_webhook_auth(raw_body, x_hna_webhook_secret, x_hna_webhook_signature)
+    payload = AppsScriptWebhookPayload.model_validate_json(raw_body)
+    return process_webhook_changes(
+        db,
+        spreadsheet_id=payload.spreadsheet_id,
+        worksheet_name=payload.worksheet_name,
+        trigger_type=payload.trigger_type,
+        delivery_id=payload.delivery_id,
+        edited_rows=[r.model_dump() for r in payload.edited_rows],
+        reconcile_recommended=payload.reconcile_recommended,
+    )
+
+
+@router.post("/reconcile-scheduled")
+async def scheduled_reconcile_webhook(
+    request: Request,
+    x_hna_webhook_secret: Optional[str] = Header(None),
+    x_hna_webhook_signature: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    raw_body = await request.body()
+    _verify_webhook_auth(raw_body, x_hna_webhook_secret, x_hna_webhook_signature)
+    sources = db.execute(
+        select(SheetSyncSource).where(
+            SheetSyncSource.sync_enabled.is_(True),
+            SheetSyncSource.initial_sync_approved.is_(True),
+        )
+    ).scalars().all()
+    results = []
+    for src in sources:
+        try:
+            run = reconcile_source(db, source_id=src.id, trigger_source="scheduler")
+            results.append({"source_id": src.id, "run_id": run.id, "status": run.status})
+        except Exception as exc:
+            src.last_sync_status = "error"
+            src.last_error_message = str(exc)
+            db.commit()
+            results.append({"source_id": src.id, "status": "error", "error": str(exc)})
+    return {"reconciled_sources": len(results), "results": results}

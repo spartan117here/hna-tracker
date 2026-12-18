@@ -27,6 +27,7 @@ from app.schemas.customers import (
     InvitationBriefOut,
 )
 from app.services.audit_service import log_audit
+from app.services.google_sheets_sync_service import mark_entity_manually_protected
 
 router = APIRouter(prefix="/customers", tags=["Customers"])
 
@@ -48,6 +49,7 @@ def _to_customer_out(cust: Customer) -> CustomerOut:
                 invitation_status=inv.invitation_status,
                 match_status=inv.match_status,
                 is_personal_invitation=inv.is_personal_invitation,
+                is_active=inv.is_active,
                 attendance_records=[AttendanceOut.model_validate(a) for a in inv.attendance_records],
                 followups=[
                     FollowupOut(
@@ -80,6 +82,9 @@ def _to_customer_out(cust: Customer) -> CustomerOut:
         diamond_cts=cust.diamond_cts,
         silver_weight=cust.silver_weight,
         notes=cust.notes,
+        is_active=cust.is_active,
+        sheet_sync_status=cust.sheet_sync_status,
+        last_synced_at=cust.last_synced_at,
         invitations=inv_briefs,
         created_at=cust.created_at,
         updated_at=cust.updated_at,
@@ -261,5 +266,6 @@ def update_customer(
         entity_type="customer",
         entity_id=cust.id,
     )
+    mark_entity_manually_protected(db, "guest_tracker", cust.id)
     db.commit()
     return get_customer(customer_id=customer_id, current=current, db=db)

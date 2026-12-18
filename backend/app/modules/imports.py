@@ -1,5 +1,7 @@
+import io
 from typing import List, Optional
 
+import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -155,10 +157,12 @@ def confirm_import(
 @router.get("/{batch_id}/errors")
 def list_batch_errors(
     batch_id: int,
+    export: Optional[str] = Query(None, pattern="^csv$"),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS)),
     db: Session = Depends(get_db),
 ):
-    if not db.get(ImportBatch, batch_id):
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
         raise NotFoundException("ImportBatch", batch_id)
     errs = db.execute(
         select(ImportRowError).where(ImportRowError.import_batch_id == batch_id).order_by(ImportRowError.row_number)
@@ -166,20 +170,54 @@ def list_batch_errors(
     logs = db.execute(
         select(ImportChangeLog).where(ImportChangeLog.import_batch_id == batch_id).order_by(ImportChangeLog.row_number)
     ).scalars().all()
+    error_rows = [
+        {
+            "id": e.id,
+            "row_number": e.row_number,
+            "severity": e.severity,
+            "field_name": e.field_name,
+            "error_code": e.error_code,
+            "message": e.message,
+            "resolution_status": e.resolution_status,
+            "raw_row_data": e.raw_row_data,
+        }
+        for e in errs
+    ]
+    if export == "csv":
+        if error_rows:
+            csv_rows = [
+                {
+                    "row_number": r["row_number"],
+                    "severity": r["severity"],
+                    "field_name": r["field_name"] or "",
+                    "error_code": r["error_code"],
+                    "message": r["message"],
+                }
+                for r in error_rows
+            ]
+        else:
+            # Also export preview-time errors/warnings if batch has not been confirmed yet
+            csv_rows = []
+            for pr in (batch.preview_payload or {}).get("rows", []):
+                for issue_sev, items in [("error", pr.get("errors", [])), ("warning", pr.get("warnings", []))]:
+                    for item in items:
+                        csv_rows.append({
+                            "row_number": pr.get("row_number"),
+                            "severity": issue_sev,
+                            "field_name": item.get("field", ""),
+                            "error_code": item.get("code", ""),
+                            "message": item.get("message", ""),
+                        })
+        df = pd.DataFrame(csv_rows, columns=["row_number", "severity", "field_name", "error_code", "message"])
+        buf = io.BytesIO()
+        df.to_csv(buf, index=False, encoding="utf-8")
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="hna_import_issues_batch_{batch_id}.csv"'},
+        )
     return {
-        "errors": [
-            {
-                "id": e.id,
-                "row_number": e.row_number,
-                "severity": e.severity,
-                "field_name": e.field_name,
-                "error_code": e.error_code,
-                "message": e.message,
-                "resolution_status": e.resolution_status,
-                "raw_row_data": e.raw_row_data,
-            }
-            for e in errs
-        ],
+        "errors": error_rows,
         "change_logs": [
             {
                 "id": l.id,

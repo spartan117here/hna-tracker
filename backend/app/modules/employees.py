@@ -30,6 +30,7 @@ from app.schemas.organization import (
 )
 from app.services.audit_service import log_audit
 from app.services.employee_matching_service import normalize_employee_name
+from app.services.google_sheets_sync_service import mark_entity_manually_protected
 
 router = APIRouter(prefix="/employees", tags=["Employees"])
 
@@ -196,6 +197,7 @@ def update_employee(
         entity_type="employee",
         entity_id=emp.id,
     )
+    mark_entity_manually_protected(db, "employees", emp.id)
     db.commit()
 
     refreshed = db.execute(
@@ -263,6 +265,7 @@ def transfer_employee(
             "note": "Historical invitation attributions preserved",
         },
     )
+    mark_entity_manually_protected(db, "employees", emp.id)
     db.commit()
 
     refreshed = db.execute(

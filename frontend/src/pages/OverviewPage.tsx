@@ -10,10 +10,10 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { CheckCircle2, Clock, Mail, PhoneCall, Target, Users } from "lucide-react";
-import { apiClient } from "../services/apiClient";
+import { Award, Building2, CheckCircle2, Clock, Mail, PhoneCall, RefreshCw, ShoppingBag, Target, Users } from "lucide-react";
+import { apiClient, extractErrorMessage } from "../services/apiClient";
 import type { DashboardResponse } from "../types/api";
-import { Card, KpiCard, PageHeader } from "../components/UI";
+import { AlertBanner, Card, KpiCard, PageHeader, StatusBadge, formatINR } from "../components/UI";
 import { OFFICIAL_SOURCES, OFFICIAL_SOURCE_TARGETS } from "../utils/sources";
 
 export const OverviewPage: React.FC = () => {
@@ -67,7 +67,25 @@ export const OverviewPage: React.FC = () => {
             ? `${data.event.event_name} · ${data.event.is_year_confirmed && data.event.event_year ? data.event.event_year : "Feb 6 & Feb 7"}`
             : "HNA Event Overview"
         }
+        actions={
+          <button
+            type="button"
+            onClick={() => dashboardQuery.refetch()}
+            className="w-full sm:w-auto min-h-[40px] px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 inline-flex items-center justify-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${dashboardQuery.isFetching ? "animate-spin" : ""}`} />
+            Refresh Data
+          </button>
+        }
       />
+
+      {dashboardQuery.isError && (
+        <div className="mb-4">
+          <AlertBanner type="error" title="Could Not Load Dashboard Metrics">
+            {extractErrorMessage(dashboardQuery.error)}
+          </AlertBanner>
+        </div>
+      )}
 
       {dashboardQuery.isLoading ? (
         <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 mb-5">
@@ -184,7 +202,7 @@ export const OverviewPage: React.FC = () => {
       </Card>
 
       {/* Compact Source Comparison Chart */}
-      <Card title="Source Target vs Confirmed Chart" subtitle="Visual comparison across all 13 sources">
+      <Card title="Source Target vs Confirmed Chart" subtitle="Visual comparison across all 13 sources" className="mb-5">
         <div className="h-64 sm:h-72 w-full">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
@@ -210,6 +228,114 @@ export const OverviewPage: React.FC = () => {
           </ResponsiveContainer>
         </div>
       </Card>
+
+      {/* Live Customers, Staff, Purchases & Incentives Summary */}
+      {kpis && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-5">
+          <KpiCard
+            label="Total Customers"
+            value={kpis.total_customers ?? kpis.total_invited}
+            sublabel="Records in database"
+            icon={<Users className="w-4 h-4 sm:w-5 sm:h-5" />}
+            accent="navy"
+          />
+          <KpiCard
+            label="Active Employees"
+            value={kpis.total_employees ?? data?.employee_performance?.length ?? 0}
+            sublabel="Showroom staff records"
+            icon={<Building2 className="w-4 h-4 sm:w-5 sm:h-5" />}
+            accent="navy"
+          />
+          <KpiCard
+            label="Eligible Purchases"
+            value={formatINR(kpis.eligible_purchase_amount)}
+            sublabel={`${kpis.eligible_purchase_count} bills · ${kpis.cross_branch_purchase_count} cross-branch`}
+            icon={<ShoppingBag className="w-4 h-4 sm:w-5 sm:h-5" />}
+            accent="emerald"
+          />
+          <KpiCard
+            label="Incentives"
+            value={
+              kpis.incentive_policy_enabled && kpis.incentive_total_calculated != null
+                ? formatINR(kpis.incentive_total_calculated)
+                : "Pending Approval"
+            }
+            sublabel={
+              kpis.incentive_policy_enabled
+                ? `${kpis.incentive_records_count} attributed credits`
+                : `${kpis.incentive_records_count} attributed · formula disabled`
+            }
+            icon={<Award className="w-4 h-4 sm:w-5 sm:h-5" />}
+            accent="gold"
+          />
+        </div>
+      )}
+
+      {/* Participating Branch & Employee Performance */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card
+          title="Participating Branch Performance"
+          subtitle="Live branch invitations, confirmations, and attendance"
+        >
+          {!data?.branch_progress || data.branch_progress.length === 0 ? (
+            <p className="text-xs text-slate-500">No participating branches configured yet.</p>
+          ) : (
+            <div className="space-y-2">
+              {data.branch_progress.map((b) => (
+                <div
+                  key={b.branch_id}
+                  className="flex items-center justify-between gap-2 p-3 border border-slate-200 rounded-md bg-slate-50/60 text-xs"
+                >
+                  <div>
+                    <div className="font-semibold text-navy-900">{b.branch_name}</div>
+                    <div className="text-slate-500">
+                      Target {b.invite_target} · Follow-ups {b.followups}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 justify-end">
+                    <StatusBadge label={`Invited ${b.invited}`} variant="navy" />
+                    <StatusBadge label={`Confirmed ${b.confirmed}`} variant="success" />
+                    <StatusBadge label={`Attended ${b.attended}`} variant="gold" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        <Card
+          title="Employee Performance"
+          subtitle="Inviting salesperson metrics from PostgreSQL records"
+        >
+          {!data?.employee_performance || data.employee_performance.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              No employee invitation attributions yet. Import customers or add invitations to see salesperson totals.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {data.employee_performance.slice(0, 10).map((emp) => (
+                <div
+                  key={emp.employee_id}
+                  className="flex items-center justify-between gap-2 p-3 border border-slate-200 rounded-md bg-slate-50/60 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold text-navy-900 truncate">{emp.employee_name}</div>
+                    <div className="text-slate-500">{emp.branch_name}</div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="font-semibold text-navy-900 tabular-nums">
+                      {emp.invited} invited · {emp.confirmed} confirmed
+                    </div>
+                    <div className="text-slate-500 tabular-nums">
+                      Attended {emp.attended} · Follow-ups {emp.followups}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      </div>
     </div>
   );
 };

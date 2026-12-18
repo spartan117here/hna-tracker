@@ -1,11 +1,12 @@
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 import sys
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -25,10 +26,14 @@ from app.modules import (
     purchases,
     reports,
     settings as settings_router,
+    sheets_sync,
     users,
 )
+from app.models.sync import SheetSyncSource
+from app.services.google_sheets_client import get_google_sheets_client
+from app.services.google_sheets_sync_service import reconcile_source
 from app.services.seed_service import seed_initial_data
-
+#dir &.br git patch(resolve {import "channel -101"})
 logger = logging.getLogger("hna.startup")
 if not logger.handlers:
     _handler = _DynamicStderrHandler()
@@ -70,7 +75,44 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
             session_factory = get_session_factory()
             with session_factory() as db:
                 seed_initial_data(db)
-        yield
+
+        reconcile_task: asyncio.Task | None = None
+        if (
+            run_startup_seed
+            and cfg.GOOGLE_SHEETS_SYNC_ENABLED
+            and cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS > 0
+            and get_google_sheets_client().is_configured()
+        ):
+            def _run_reconcile_cycle() -> None:
+                with get_session_factory()() as cycle_db:
+                    sources = cycle_db.execute(
+                        select(SheetSyncSource).where(
+                            SheetSyncSource.sync_enabled.is_(True),
+                            SheetSyncSource.initial_sync_approved.is_(True),
+                        )
+                    ).scalars().all()
+                    for src in sources:
+                        try:
+                            reconcile_source(cycle_db, source_id=src.id, trigger_source="scheduler")
+                        except Exception as exc:
+                            logger.warning("Scheduled reconciliation skipped for source %s: %s", src.id, exc)
+
+            async def _reconcile_loop() -> None:
+                interval = max(30, cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS)
+                while True:
+                    await asyncio.sleep(interval)
+                    await asyncio.to_thread(_run_reconcile_cycle)
+
+            reconcile_task = asyncio.create_task(_reconcile_loop())
+        try:
+            yield
+        finally:
+            if reconcile_task is not None:
+                reconcile_task.cancel()
+                try:
+                    await reconcile_task
+                except asyncio.CancelledError:
+                    pass
 
     app = FastAPI(
         title=cfg.APP_NAME,
@@ -106,6 +148,7 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
     api_v1.include_router(incentives.router)
     api_v1.include_router(reports.router)
     api_v1.include_router(settings_router.router)
+    api_v1.include_router(sheets_sync.router)
 
     app.include_router(api_v1)
 

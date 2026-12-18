@@ -21,6 +21,7 @@ from app.database.session import get_db
 from app.models.customers import EventAttendance, Invitation
 from app.schemas.customers import AttendanceOut, AttendanceUpsertRequest
 from app.services.audit_service import log_audit
+from app.services.google_sheets_sync_service import mark_entity_manually_protected
 
 router = APIRouter(prefix="/attendance", tags=["Attendance"])
 
@@ -135,6 +136,7 @@ def upsert_attendance(
             "time_slot": payload.time_slot,
         },
     )
+    mark_entity_manually_protected(db, "guest_tracker", inv.customer_id)
     db.commit()
     db.refresh(record)
     return AttendanceOut.model_validate(record)

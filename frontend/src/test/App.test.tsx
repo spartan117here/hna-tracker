@@ -634,4 +634,421 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
     expect(await screen.findByText("Invite Progress by Source")).toBeInTheDocument();
   });
+
+  it("completes Excel import preview, validation warnings/errors, confirm, and live dashboard rendering", async () => {
+    const mockUser = {
+      id: 1,
+      username: "HNA_TRACKER",
+      email: "hna-tracker@pothysswarnamahal.com",
+      full_name: "HNA Tracker Operator",
+      is_active: true,
+      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
+      permissions: ["dashboard.view"],
+      created_at: "2026-12-17T08:09:45Z",
+    };
+
+    const events = [
+      {
+        id: 1,
+        event_code: "PSM-HNA-FEB",
+        event_name: "Pothys Swarna Mahal HNA Showcase",
+        start_date: "2027-02-06",
+        end_date: "2027-02-07",
+        event_year: 2027,
+        is_year_confirmed: false,
+        status: "active",
+        total_target: 1000,
+        source_targets: [],
+        created_at: "",
+        updated_at: "",
+      },
+    ];
+
+    const previewPayload = {
+      batch_id: 55,
+      event_id: 1,
+      file_name: "master_tracker.xlsx",
+      file_hash: "abc123",
+      detected_sheets: ["Guest Tracker", "Notes"],
+      selected_sheet: "Guest Tracker",
+      header_row: 23,
+      detected_columns: [
+        { column_letter: "B", header: "Cust ID", key: "B::Cust ID" },
+        { column_letter: "C", header: "Customers Name", key: "C::Customers Name" },
+        { column_letter: "F", header: "Source", key: "F::Source" },
+      ],
+      column_mapping: {
+        external_customer_id: "B::Cust ID",
+        customer_name: "C::Customers Name",
+        source: "F::Source",
+      },
+      validation_anomalies: [],
+      section_a_targets: [],
+      summary: {
+        total_non_empty_rows: 2,
+        blank_rows_skipped: 10,
+        new_count: 1,
+        updated_count: 0,
+        unchanged_count: 0,
+        conflicting_count: 0,
+        rejected_count: 1,
+        employee_matched_count: 1,
+        employee_ambiguous_count: 0,
+        employee_unmatched_count: 0,
+        error_count: 1,
+        warning_count: 0,
+      },
+      rows: [
+        {
+          row_number: 24,
+          classification: "new",
+          external_customer_id: "XLS-901",
+          customer_name: "Lakshmi Iyer",
+          source: "Chromepet",
+          employee_match_status: "matched",
+          matched_employee_name: "Arjun Nair",
+          candidate_employees: [],
+          invitation_status: "Confirmed",
+          errors: [],
+          warnings: [],
+          changes: {},
+        },
+        {
+          row_number: 25,
+          classification: "rejected",
+          external_customer_id: "BAD!",
+          customer_name: null,
+          source: "Padi",
+          employee_match_status: "unmatched",
+          candidate_employees: [],
+          invitation_status: "No response",
+          errors: [{ field: "customer_name", code: "MISSING_CUSTOMER_NAME", message: "Customers Name is required" }],
+          warnings: [],
+          changes: {},
+        },
+      ],
+      status: "previewed",
+    };
+
+    const batches = [
+      {
+        id: 50,
+        event_id: 1,
+        import_type: "master_tracker",
+        file_name: "prior_sheet.xlsx",
+        file_hash: "xyz",
+        sheet_name: "Guest Tracker",
+        status: "confirmed",
+        validation_anomalies: [],
+        summary_stats: { applied_new: 12, applied_updated: 3, rejected_count: 1 },
+        created_at: "2026-12-17T08:00:00Z",
+        confirmed_at: "2026-12-17T08:01:00Z",
+      },
+    ];
+
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      if (url === "/auth/me") return { data: mockUser } as any;
+      if (url.startsWith("/events")) return { data: events } as any;
+      if (url === "/imports") return { data: batches } as any;
+      if (url.startsWith("/reports/dashboard")) {
+        return {
+          data: {
+            event: events[0],
+            kpis: {
+              total_target: 1000,
+              total_customers: 42,
+              total_employees: 8,
+              total_invited: 42,
+              personal_invitations: 40,
+              confirmed_customers: 25,
+              pending_responses: 12,
+              followups_completed: 30,
+              followups_pending: 5,
+              unmatched_inviters: 0,
+              attendance_total_unique: 18,
+              day1_attended: 14,
+              day2_attended: 9,
+              gold_weight: 500,
+              diamond_cts: 12,
+              silver_weight: 100,
+              purchase_count: 3,
+              eligible_purchase_count: 3,
+              eligible_purchase_amount: 950000,
+              cross_branch_purchase_count: 2,
+              incentive_policy_enabled: false,
+              incentive_records_count: 3,
+              incentive_total_calculated: null,
+            },
+            source_progress: [],
+            branch_progress: [
+              { branch_id: 1, branch_code: "CHR", branch_name: "Chromepet", invite_target: 300, invited: 22, confirmed: 15, attended: 10, followups: 12, gold_weight: 300, diamond_cts: 7 },
+            ],
+            employee_performance: [
+              { employee_id: 10, employee_name: "Arjun Nair", branch_name: "Chromepet", invited: 15, confirmed: 10, followups: 8, attended: 7, gold_weight: 210, diamond_cts: 5 },
+            ],
+          },
+        } as any;
+      }
+      return { data: [] } as any;
+    });
+
+    const postSpy = vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+      if (url === "/imports/preview") return { data: previewPayload } as any;
+      if (url === "/imports/55/confirm") {
+        return {
+          data: {
+            ...previewPayload,
+            status: "confirmed",
+            summary: { ...previewPayload.summary, applied_new: 1, applied_updated: 0, skipped_unchanged: 0, skipped_conflicts: 0, rejected_count: 1 },
+          },
+        } as any;
+      }
+      return { data: {} } as any;
+    });
+
+    localStorage.setItem("hna_access_token", "mock-jwt-token");
+    localStorage.setItem("hna_user", JSON.stringify(mockUser));
+
+    // Verify Excel Import page renders history, uploads & previews, shows blocking errors, and confirms
+    const impView = renderApp("/imports");
+    expect(await screen.findByText("prior_sheet.xlsx")).toBeInTheDocument();
+
+    const fileInput = screen.getByLabelText(/Excel File/i) as HTMLInputElement;
+    const testFile = new File(["dummy"], "master_tracker.xlsx", {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    fireEvent.change(fileInput, { target: { files: [testFile] } });
+    fireEvent.click(screen.getByRole("button", { name: /Preview File/i }));
+
+    expect(await screen.findByText(/Lakshmi Iyer/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Blocking Errors \(1 rows rejected\)/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Download Error Report/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Import/i }));
+    expect(await screen.findByText(/Import confirmed: 1 added, 0 updated/i)).toBeInTheDocument();
+    expect(postSpy).toHaveBeenCalledWith("/imports/55/confirm", { conflict_strategy: "skip_conflicts" });
+
+    // Verify Dashboard renders live database stats for customers, staff, branches, and employees
+    impView.unmount();
+    renderApp("/");
+    expect(await screen.findByText("Participating Branch Performance")).toBeInTheDocument();
+    expect(await screen.findByText("Total Customers")).toBeInTheDocument();
+    expect(await screen.findByText("Active Employees")).toBeInTheDocument();
+    expect(await screen.findByText("Pending Approval")).toBeInTheDocument();
+    expect(await screen.findByText("Arjun Nair")).toBeInTheDocument();
+  });
+
+  it("supports Google Sheets inspection, initial sync approval, and automatic live UI refresh on revision bump", async () => {
+    const mockUser = {
+      id: 1,
+      username: "HNA_TRACKER",
+      email: "hna-tracker@pothys-hna.local",
+      full_name: "HNA Tracker Operator",
+      is_active: true,
+      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
+      permissions: ["dashboard.view", "imports.write", "settings.write"],
+      created_at: "2026-12-05T00:00:00Z",
+    };
+
+    const sources: any[] = [];
+    let currentRev = "r1-a1";
+    let dashCustCount = 10;
+
+    const inspectResp = {
+      spreadsheet_id: "live-sheet-xyz",
+      spreadsheet_title: "PSM HNA Master Live",
+      worksheets: [{ sheet_id: 0, title: "Guest Tracker", row_count: 105, column_count: 14 }],
+      selected_worksheet: "Guest Tracker",
+      entity_type: "guest_tracker",
+      detected_header_row: 23,
+      suggested_data_start_row: 24,
+      total_non_empty_rows: 12,
+      columns: [
+        { column_letter: "B", column_index: 2, header: "Cust ID", key: "B::Cust ID" },
+        { column_letter: "C", column_index: 3, header: "Customers Name", key: "C::Customers Name" },
+        { column_letter: "F", column_index: 6, header: "Source", key: "F::Source" },
+      ],
+      suggested_mapping: {
+        external_customer_id: "B::Cust ID",
+        customer_name: "C::Customers Name",
+        source: "F::Source",
+      },
+      sample_rows: [{ row_number: 24, values: { "B::Cust ID": "GS-101", "C::Customers Name": "Radha", "F::Source": "Chromepet" } }],
+    };
+
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      if (url === "/auth/me") return { data: mockUser } as any;
+      if (url === "/sheets-sync/live-revision") {
+        return {
+          data: {
+            revision: currentRev,
+            active_sources_count: sources.filter((s) => s.initial_sync_approved).length,
+            last_synced_at: "2026-12-17T13:00:00Z",
+            last_run_status: "completed",
+            sync_enabled: true,
+            poll_interval_seconds: 15,
+          },
+        } as any;
+      }
+      if (url === "/sheets-sync/status") {
+        return {
+          data: {
+            service_account_configured: true,
+            auth_source: "env_json",
+            service_account_hint: "...@project.iam.gserviceaccount.com",
+            webhook_secret_configured: true,
+            sync_enabled: true,
+            revision: currentRev,
+            active_sources_count: sources.filter((s) => s.initial_sync_approved).length,
+            reconcile_interval_seconds: 300,
+            poll_interval_seconds: 15,
+            sources,
+          },
+        } as any;
+      }
+      if (url.startsWith("/events")) {
+        return { data: [{ id: 1, event_code: "HNA-2027", event_name: "HNA Event", status: "active", total_target: 1000, source_targets: [], is_year_confirmed: false, created_at: "" }] } as any;
+      }
+      if (url.includes("/runs")) return { data: [] } as any;
+      if (url.startsWith("/reports/dashboard")) {
+        return {
+          data: {
+            event: null,
+            kpis: {
+              total_target: 1000,
+              total_customers: dashCustCount,
+              total_employees: 5,
+              total_invited: dashCustCount,
+              personal_invitations: dashCustCount,
+              confirmed_customers: 4,
+              pending_responses: 6,
+              followups_completed: 2,
+              followups_pending: 2,
+              unmatched_inviters: 0,
+              attendance_total_unique: 1,
+              day1_attended: 1,
+              day2_attended: 0,
+              gold_weight: 100,
+              diamond_cts: 1,
+              silver_weight: 10,
+              purchase_count: 0,
+              eligible_purchase_count: 0,
+              eligible_purchase_amount: 0,
+              cross_branch_purchase_count: 0,
+              incentive_policy_enabled: false,
+              incentive_records_count: 0,
+              incentive_total_calculated: null,
+            },
+            source_progress: [],
+            branch_progress: [],
+            employee_performance: [],
+          },
+        } as any;
+      }
+      return { data: [] } as any;
+    });
+
+    vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+      if (url === "/sheets-sync/inspect") return { data: inspectResp } as any;
+      if (url === "/sheets-sync/sources") {
+        const src = {
+          id: 77,
+          name: "PSM HNA Master Live — Guest Tracker",
+          event_id: 1,
+          spreadsheet_id: "live-sheet-xyz",
+          worksheet_name: "Guest Tracker",
+          entity_type: "guest_tracker",
+          header_row_index: 23,
+          data_start_row: 24,
+          column_mapping: inspectResp.suggested_mapping,
+          sync_enabled: true,
+          initial_sync_approved: false,
+          conflict_policy: "preserve_manual",
+          deletion_policy: "soft_deactivate",
+          last_sync_status: "pending_initial_sync",
+          webhook_event_count: 0,
+          created_at: "",
+          updated_at: "",
+        };
+        sources.splice(0, sources.length, src);
+        return { data: src } as any;
+      }
+      if (url === "/sheets-sync/sources/77/initial-preview") {
+        return {
+          data: {
+            id: 201,
+            sync_source_id: 77,
+            run_type: "initial_preview",
+            trigger_source: "admin_ui",
+            status: "previewed",
+            rows_scanned: 12,
+            rows_inserted: 12,
+            rows_updated: 0,
+            rows_unchanged: 0,
+            rows_soft_deactivated: 0,
+            rows_skipped_conflict: 0,
+            rows_failed: 0,
+            summary_payload: {},
+            started_at: "",
+          },
+        } as any;
+      }
+      if (url === "/sheets-sync/sources/77/initial-approve") {
+        sources[0].initial_sync_approved = true;
+        sources[0].last_sync_status = "synced";
+        currentRev = "r2-a2";
+        dashCustCount = 22;
+        return {
+          data: {
+            id: 202,
+            sync_source_id: 77,
+            run_type: "initial_sync",
+            trigger_source: "admin_ui",
+            status: "completed",
+            rows_scanned: 12,
+            rows_inserted: 12,
+            rows_updated: 0,
+            rows_unchanged: 0,
+            rows_soft_deactivated: 0,
+            rows_skipped_conflict: 0,
+            rows_failed: 0,
+            summary_payload: {},
+            started_at: "",
+          },
+        } as any;
+      }
+      return { data: {} } as any;
+    });
+
+    localStorage.setItem("hna_access_token", "mock-jwt-token");
+    localStorage.setItem("hna_user", JSON.stringify(mockUser));
+
+    const view = renderApp("/sheets-sync");
+    expect(await screen.findByText("Google Sheets Real-Time Sync")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText(/Paste ID from docs\.google\.com/i), {
+      target: { value: "live-sheet-xyz" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Inspect Live Spreadsheet/i }));
+    expect(await screen.findByText(/Column Mapping \(3 sheet columns detected\)/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Save Google Sheet Connection/i }));
+    expect(await screen.findByText(/Saved sync source "PSM HNA Master Live — Guest Tracker"/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /1\. Initial Preview/i }));
+    expect(await screen.findByText(/Initial Sync Preview Summary/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Approve & Execute Initial Full Sync/i }));
+    expect(await screen.findByText(/Initial synchronization completed: 12 added/i)).toBeInTheDocument();
+
+    // Render Dashboard -> initial synchronized count is 22, then simulate live Google Sheets webhook revision bump -> 37
+    view.unmount();
+    renderApp("/");
+    expect((await screen.findAllByText("22")).length).toBeGreaterThanOrEqual(1);
+
+    currentRev = "r3-a9";
+    dashCustCount = 37;
+    fireEvent.click(screen.getAllByRole("button", { name: /Refresh synchronized data/i })[0]);
+    expect((await screen.findAllByText("37")).length).toBeGreaterThanOrEqual(1);
+  });
 });

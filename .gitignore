@@ -3,6 +3,12 @@
 backend/.env
 frontend/.env
 *.local
+*service-account*.json
+*service_account*.json
+*credentials*.json
+gen-lang-client-*.json
+google-*.json
+backend/secrets/
 
 # Python
 __pycache__/

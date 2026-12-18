@@ -1,8 +1,10 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckSquare, Search } from "lucide-react";
+import { CheckSquare, RefreshCw, Search } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
-import type { EventItem, Invitation, PaginatedResponse } from "../types/api";
+import type { EventItem, Invitation } from "../types/api";
+import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
+import { fetchPagedSearch } from "../utils/paginatedFetch";
 import { AlertBanner, Card, EmptyState, KpiCard, PageHeader, StatusBadge, statusVariant } from "../components/UI";
 
 interface AttendanceRow {
@@ -26,6 +28,7 @@ export const AttendancePage: React.FC = () => {
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   const [showForm, setShowForm] = useState(false);
+  const [invSearch, setInvSearch] = useState("");
   const [formState, setFormState] = useState({
     invitation_id: "",
     event_date: "2027-02-06",
@@ -53,8 +56,14 @@ export const AttendancePage: React.FC = () => {
   });
 
   const invitationsQuery = useQuery({
-    queryKey: ["invitations-for-attendance"],
-    queryFn: async () => (await apiClient.get<PaginatedResponse<Invitation>>("/invitations?page_size=200")).data,
+    queryKey: ["invitations-for-attendance", invSearch.trim()],
+    enabled: showForm,
+    queryFn: async () =>
+      fetchPagedSearch<Invitation>("/invitations", {
+        search: invSearch,
+        page: 1,
+        pageSize: 100,
+      }),
   });
 
   const upsertMutation = useMutation({
@@ -68,8 +77,7 @@ export const AttendancePage: React.FC = () => {
         })
       ).data,
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["attendance"] });
-      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      invalidateHnaOperationalQueries(qc);
       setShowForm(false);
       setFeedback({ type: "success", text: "Attendance updated." });
     },
@@ -89,16 +97,25 @@ export const AttendancePage: React.FC = () => {
         title="Attendance"
         subtitle="Mark customer arrival for Day 1 (Feb 6) and Day 2 (Feb 7)"
         actions={
-          <button
-            type="button"
-            onClick={() => {
-              setFormState((s) => ({ ...s, event_date: d1 }));
-              setShowForm((v) => !v);
-            }}
-            className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md"
-          >
-            <CheckSquare className="w-4 h-4" /> Update Attendance
-          </button>
+          <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => attendanceQuery.refetch()}
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${attendanceQuery.isFetching ? "animate-spin" : ""}`} /> Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFormState((s) => ({ ...s, event_date: d1 }));
+                setShowForm((v) => !v);
+              }}
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md"
+            >
+              <CheckSquare className="w-4 h-4" /> Update Attendance
+            </button>
+          </div>
         }
       />
 
@@ -132,12 +149,24 @@ export const AttendancePage: React.FC = () => {
             </div>
             <div>
               <label className="block text-xs text-slate-600 mb-1">Customer *</label>
+              <input
+                placeholder="Search customer..."
+                value={invSearch}
+                onChange={(e) => setInvSearch(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-1.5 mb-1.5 text-xs border border-slate-300 rounded-md bg-white"
+              />
               <select
                 value={formState.invitation_id}
                 onChange={(e) => setFormState({ ...formState, invitation_id: e.target.value })}
                 className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-md bg-white"
               >
-                <option value="">Select Customer</option>
+                <option value="">
+                  Select Customer ({invitationsQuery.data?.items.length || 0}
+                  {(invitationsQuery.data?.total || 0) > (invitationsQuery.data?.items.length || 0)
+                    ? ` of ${invitationsQuery.data?.total}`
+                    : ""}
+                  )
+                </option>
                 {invitationsQuery.data?.items.map((i) => (
                   <option key={i.id} value={i.id}>
                     {i.customer_name} {i.mobile_number ? `(${i.mobile_number})` : ""}
@@ -223,7 +252,17 @@ export const AttendancePage: React.FC = () => {
           </select>
         </div>
 
-        {rows.length === 0 ? (
+        {attendanceQuery.isError ? (
+          <AlertBanner type="error" title="Could Not Load Attendance">
+            {extractErrorMessage(attendanceQuery.error)}
+          </AlertBanner>
+        ) : attendanceQuery.isLoading ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {[1, 2].map((i) => (
+              <div key={i} className="h-24 bg-slate-100 rounded-lg animate-pulse" />
+            ))}
+          </div>
+        ) : rows.length === 0 ? (
           <EmptyState title="No attendance records" description="Tap Update Attendance above or change filters." />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

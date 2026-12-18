@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 from fastapi import APIRouter, Depends, Query, Response
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.deps import (
@@ -260,6 +260,18 @@ def get_dashboard_summary(
         inc_stmt = inc_stmt.where(Incentive.employee_id == scoped_emp_id)
     incentives = db.execute(inc_stmt).scalars().all()
 
+    total_customers = (
+        len({inv.customer_id for inv in invitations})
+        if (scoped_branch_id is not None or scoped_emp_id is not None)
+        else db.execute(select(func.count()).select_from(Customer)).scalar_one()
+    )
+    emp_count_stmt = select(func.count()).select_from(Employee).where(Employee.is_active.is_(True))
+    if scoped_branch_id is not None:
+        emp_count_stmt = emp_count_stmt.where(Employee.current_branch_id == scoped_branch_id)
+    if scoped_emp_id is not None:
+        emp_count_stmt = emp_count_stmt.where(Employee.id == scoped_emp_id)
+    total_employees = db.execute(emp_count_stmt).scalar_one()
+
     return {
         "event": {
             "id": event.id,
@@ -273,6 +285,8 @@ def get_dashboard_summary(
         },
         "kpis": {
             "total_target": total_target,
+            "total_customers": total_customers,
+            "total_employees": total_employees,
             "total_invited": len(invitations),
             "personal_invitations": personal_inv,
             "confirmed_customers": confirmed,

@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { LiveSyncWatcher } from "../components/LiveSyncWatcher";
 
 interface NavItem {
   label: string;
@@ -107,14 +108,17 @@ export const AppLayout: React.FC = () => {
               <div className="text-[10px] text-gold-400 uppercase tracking-wider truncate">Pothys Swarna Mahal</div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setDrawerOpen(true)}
-            aria-label="Open navigation menu"
-            className="w-11 h-11 flex items-center justify-center rounded-md text-slate-200 hover:bg-navy-800 active:bg-navy-700 shrink-0"
-          >
-            <Menu className="w-6 h-6" />
-          </button>
+          <div className="flex items-center gap-1">
+            <LiveSyncWatcher compact />
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open navigation menu"
+              className="w-11 h-11 flex items-center justify-center rounded-md text-slate-200 hover:bg-navy-800 active:bg-navy-700 shrink-0"
+            >
+              <Menu className="w-6 h-6" />
+            </button>
+          </div>
         </header>
 
         {/* Desktop Compact Top Bar */}
@@ -122,6 +126,7 @@ export const AppLayout: React.FC = () => {
           <div className="text-xs font-medium text-navy-900">
             Pothys Swarna Mahal — HNA Event Tracker
           </div>
+          <LiveSyncWatcher />
         </header>
 
         {/* Page Container */}

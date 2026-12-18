@@ -10,9 +10,10 @@ import pandas as pd
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.worksheet.datavalidation import DataValidation
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.exceptions import BadRequestException, NotFoundException
+from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
 from app.models.customers import Customer, EventAttendance, Invitation
 from app.models.events import Event
 from app.models.imports import ImportBatch, ImportChangeLog, ImportRowError
@@ -49,6 +50,38 @@ ALLOWED_INVITATION_STATUS = {
     "followup needed": "Follow-up needed",
 }
 
+CANONICAL_SOURCES = {
+    "chromepet": "Chromepet",
+    "padi": "Padi",
+    "pnm": "PNM",
+    "kpm": "KPM",
+    "pondy": "Pondy",
+    "tpj": "TPJ",
+    "slm": "SLM",
+    "cbe": "CBE",
+    "tvl": "TVL",
+    "ngl": "NGL",
+    "tvm": "TVM",
+    "vly": "VLY",
+    "other marketing": "Other marketing",
+}
+
+
+def _normalize_cell_str(raw_val: Any) -> Optional[str]:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, float) and raw_val.is_integer():
+        return str(int(raw_val))
+    s = str(raw_val).strip()
+    return s if s != "" else None
+
+
+def _normalize_source(raw_source: Optional[str]) -> Optional[str]:
+    if not raw_source:
+        return None
+    collapsed = " ".join(raw_source.strip().split())
+    return CANONICAL_SOURCES.get(collapsed.lower(), collapsed)
+
 
 def compute_sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
@@ -75,7 +108,8 @@ def parse_decimal(raw_val: Any, field_label: str) -> Tuple[Decimal, Optional[str
     if raw_val is None or str(raw_val).strip() == "":
         return Decimal("0.000"), None
     try:
-        dec = Decimal(str(raw_val).strip())
+        cleaned = str(raw_val).strip().replace(",", "")
+        dec = Decimal(cleaned)
         if dec < 0:
             return Decimal("0.000"), f"{field_label} cannot be negative ({raw_val})"
         return dec.quantize(Decimal("0.001")), None
@@ -331,11 +365,16 @@ def _evaluate_preview_rows(
     rows: List[Tuple[int, Dict[str, Any]]],
     column_mapping: Dict[str, Optional[str]],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    all_db_customers = db.execute(select(Customer)).scalars().all()
     existing_customers = {
         c.external_customer_id: c
-        for c in db.execute(select(Customer).where(Customer.external_customer_id.is_not(None))).scalars().all()
+        for c in all_db_customers
         if c.external_customer_id
     }
+    existing_by_mobile: Dict[str, List[Customer]] = {}
+    for c in all_db_customers:
+        if c.mobile_number:
+            existing_by_mobile.setdefault(c.mobile_number, []).append(c)
     existing_invitations = {
         inv.customer_id: inv
         for inv in db.execute(
@@ -346,6 +385,7 @@ def _evaluate_preview_rows(
     }
 
     seen_cust_ids_in_file: Dict[str, int] = {}
+    seen_mobiles_in_file: Dict[str, Tuple[int, Optional[str]]] = {}
     evaluated: List[Dict[str, Any]] = []
 
     stats = {
@@ -373,15 +413,15 @@ def _evaluate_preview_rows(
         warnings: List[Dict[str, Any]] = []
 
         raw_cid = get_mapped_val(raw_data, "external_customer_id")
-        ext_cid = str(raw_cid).strip() if raw_cid is not None and str(raw_cid).strip() != "" else None
+        ext_cid = _normalize_cell_str(raw_cid)
         raw_name = get_mapped_val(raw_data, "customer_name")
-        cust_name = str(raw_name).strip() if raw_name is not None and str(raw_name).strip() != "" else None
+        cust_name = _normalize_cell_str(raw_name)
         raw_source = get_mapped_val(raw_data, "source")
-        source_val = str(raw_source).strip() if raw_source is not None and str(raw_source).strip() != "" else None
+        source_val = _normalize_source(_normalize_cell_str(raw_source))
         raw_cat = get_mapped_val(raw_data, "customer_category")
-        cust_cat = str(raw_cat).strip() if raw_cat is not None and str(raw_cat).strip() != "" else None
+        cust_cat = _normalize_cell_str(raw_cat)
         raw_inviter = get_mapped_val(raw_data, "inviter_name")
-        inviter_name = str(raw_inviter).strip() if raw_inviter is not None and str(raw_inviter).strip() != "" else None
+        inviter_name = _normalize_cell_str(raw_inviter)
 
         # Validate Cust ID
         if not ext_cid:
@@ -411,6 +451,26 @@ def _evaluate_preview_rows(
             errors.append({"field": "mobile_number", "code": "INVALID_MOBILE", "message": mobile_err})
         elif not norm_mobile:
             warnings.append({"field": "mobile_number", "code": "MISSING_MOBILE", "message": "Mobile number is missing"})
+        else:
+            if norm_mobile in seen_mobiles_in_file:
+                prev_row, prev_cid = seen_mobiles_in_file[norm_mobile]
+                if prev_cid != ext_cid:
+                    warnings.append({
+                        "field": "mobile_number",
+                        "code": "DUPLICATE_MOBILE_IN_FILE",
+                        "message": f"Mobile number '{norm_mobile}' also appears on row {prev_row} (Cust ID {prev_cid or '?'})",
+                    })
+            else:
+                seen_mobiles_in_file[norm_mobile] = (row_num, ext_cid)
+
+            db_mob_matches = existing_by_mobile.get(norm_mobile, [])
+            other_db_custs = [c for c in db_mob_matches if c.external_customer_id != ext_cid]
+            if other_db_custs:
+                warnings.append({
+                    "field": "mobile_number",
+                    "code": "EXISTING_MOBILE_MATCH",
+                    "message": f"Mobile '{norm_mobile}' already belongs to DB customer {other_db_custs[0].customer_name} ({other_db_custs[0].external_customer_id or other_db_custs[0].id})",
+                })
 
         if not cust_cat:
             warnings.append({"field": "customer_category", "code": "MISSING_CATEGORY", "message": "Cust Category is missing"})
@@ -704,26 +764,18 @@ def remap_preview_batch(
     return batch
 
 
-def confirm_import_batch(
+def _apply_confirmed_import_rows(
     db: Session,
     *,
-    batch_id: int,
+    batch: ImportBatch,
+    event: Event,
+    rows: list[dict[str, Any]],
+    d1: date,
+    d2: date,
     user_id: int,
-    conflict_strategy: str = "skip_conflicts",
-) -> ImportBatch:
-    batch = db.get(ImportBatch, batch_id)
-    if not batch:
-        raise NotFoundException("ImportBatch", batch_id)
-    if batch.status == "confirmed":
-        raise BadRequestException("This import batch has already been confirmed")
-
-    event = db.get(Event, batch.event_id)
-    payload = batch.preview_payload or {}
-    rows = payload.get("rows", [])
-
-    d1 = event.start_date or date(2027, 2, 6)
-    d2 = event.end_date or date(2027, 2, 7)
-
+    conflict_strategy: str,
+) -> dict[str, Any]:
+    """Apply previewed import rows into customer, invitation, and attendance tables."""
     applied_new = 0
     applied_updated = 0
     skipped_unchanged = 0
@@ -918,20 +970,60 @@ def confirm_import_batch(
         "skipped_conflicts": skipped_conflicts,
         "rejected_count": rejected_count,
     })
-    batch.summary_stats = final_stats
-    batch.status = "confirmed"
-    batch.confirmed_at = datetime.now(timezone.utc)
+    return final_stats
 
-    log_audit(
-        db,
-        user_id=user_id,
-        action="excel_import_confirmed",
-        module="imports",
-        entity_type="import_batch",
-        entity_id=batch.id,
-        details=final_stats,
-    )
-    db.commit()
+
+def confirm_import_batch(
+    db: Session,
+    *,
+    batch_id: int,
+    user_id: int,
+    conflict_strategy: str = "skip_conflicts",
+) -> ImportBatch:
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
+        raise NotFoundException("ImportBatch", batch_id)
+    if batch.status == "confirmed":
+        raise BadRequestException("This import batch has already been confirmed")
+
+    event = db.get(Event, batch.event_id)
+    payload = batch.preview_payload or {}
+    rows = payload.get("rows", [])
+
+    d1 = event.start_date or date(2027, 2, 6)
+    d2 = event.end_date or date(2027, 2, 7)
+
+    try:
+        final_stats = _apply_confirmed_import_rows(
+            db,
+            batch=batch,
+            event=event,
+            rows=rows,
+            d1=d1,
+            d2=d2,
+            user_id=user_id,
+            conflict_strategy=conflict_strategy,
+        )
+        batch.summary_stats = final_stats
+        batch.status = "confirmed"
+        batch.confirmed_at = datetime.now(timezone.utc)
+
+        log_audit(
+            db,
+            user_id=user_id,
+            action="excel_import_confirmed",
+            module="imports",
+            entity_type="import_batch",
+            entity_id=batch.id,
+            details=final_stats,
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictException("Import aborted cleanly due to a conflicting duplicate record in the database.") from exc
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(batch)
     return batch
 
