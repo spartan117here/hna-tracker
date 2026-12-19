@@ -11,13 +11,17 @@ from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.core.exceptions import BadRequestException
+from app.main import _PostgresSchedulerLeaderLock, _run_reconcile_cycle
 from app.models.customers import Customer, EventAttendance, Invitation
 from app.models.events import Event
 from app.models.followups import FollowupType
 from app.models.organization import Branch, Employee, EmployeeBranchHistory
 from app.models.sales import Purchase, PurchaseAttribution
-from app.models.sync import SheetRowState, SheetSyncRowLog
-from app.services.google_sheets_client import set_google_sheets_client_override
+from app.models.sync import SheetRowState, SheetSyncRowLog, SheetSyncRun, SheetSyncSource
+from app.schemas.sales import PurchaseCreate
+from app.services.purchase_attribution_service import create_purchase_record
+from app.services.google_sheets_client import GoogleSheetsClient, extract_spreadsheet_id, set_google_sheets_client_override
+from app.services.google_sheets_sync_service import validate_managed_sheets_config
 from tests.conftest import auth_headers
 
 
@@ -69,10 +73,17 @@ class FakeGoogleSheetsClient:
 def sheets_env(monkeypatch):
     monkeypatch.setenv("GOOGLE_SHEETS_SYNC_ENABLED", "true")
     monkeypatch.setenv("GOOGLE_SHEETS_WEBHOOK_SECRET", "super-secret-webhook-test-token-123")
+    monkeypatch.setenv("HNA_GOOGLE_SPREADSHEET_ID", "")
+    monkeypatch.setenv("HNA_GOOGLE_WORKSHEET", "Guest Tracker")
+    monkeypatch.setenv("HNA_GOOGLE_HEADER_ROW", "23")
     get_settings.cache_clear()
     yield "super-secret-webhook-test-token-123"
     set_google_sheets_client_override(None)
     get_settings.cache_clear()
+
+
+def ops_headers(client, secret: str) -> dict:
+    return {**auth_headers(client), "X-HNA-Webhook-Secret": secret}
 
 
 def _guest_tracker_grid(data_rows: List[List[Any]]) -> List[List[Any]]:
@@ -104,6 +115,7 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
 ):
     secret = sheets_env
     hdrs = auth_headers(client)
+    ops_hdrs = ops_headers(client, secret)
     event = db_session.execute(select(Event)).scalar_one()
     chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
     padi = db_session.execute(select(Branch).where(Branch.branch_code == "PAD")).scalar_one()
@@ -154,7 +166,7 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
     # 2. Inspect live spreadsheet -> detects row 23 header and suggested Guest Tracker mapping
     inspect_resp = client.post(
         "/api/v1/sheets-sync/inspect",
-        headers=hdrs,
+        headers=ops_hdrs,
         json={"spreadsheet_id": ss_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"},
     )
     assert inspect_resp.status_code == 200, inspect_resp.text
@@ -168,7 +180,7 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
     # 3. Register sync source (initial_sync_approved=False by default)
     src_resp = client.post(
         "/api/v1/sheets-sync/sources",
-        headers=hdrs,
+        headers=ops_hdrs,
         json={
             "name": "Live Guest Tracker",
             "event_id": event.id,
@@ -203,12 +215,12 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
     assert blocked_wh.json()["status"] == "initial_sync_approval_required"
 
     # 5. Initial sync preview & explicit approval
-    prev_resp = client.post(f"/api/v1/sheets-sync/sources/{source_id}/initial-preview", headers=hdrs)
+    prev_resp = client.post(f"/api/v1/sheets-sync/sources/{source_id}/initial-preview", headers=ops_hdrs)
     assert prev_resp.status_code == 200
     assert prev_resp.json()["status"] == "previewed"
     assert prev_resp.json()["rows_inserted"] == 2
 
-    app_resp = client.post(f"/api/v1/sheets-sync/sources/{source_id}/initial-approve", headers=hdrs)
+    app_resp = client.post(f"/api/v1/sheets-sync/sources/{source_id}/initial-approve", headers=ops_hdrs)
     assert app_resp.status_code == 200, app_resp.text
     assert app_resp.json()["rows_inserted"] == 2
 
@@ -329,7 +341,7 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
     }
     db_session.commit()
 
-    retry_resp = client.post(f"/api/v1/sheets-sync/sources/{source_id}/retry-failed", headers=hdrs)
+    retry_resp = client.post(f"/api/v1/sheets-sync/sources/{source_id}/retry-failed", headers=ops_hdrs)
     assert retry_resp.status_code == 200, retry_resp.text
     assert retry_resp.json()["rows_inserted"] == 1
     db_session.refresh(failed_log)
@@ -400,12 +412,12 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
     # 11. Employees sync with branch transfer preserves historical invitation branch
     emp_insp = client.post(
         "/api/v1/sheets-sync/inspect",
-        headers=hdrs,
+        headers=ops_hdrs,
         json={"spreadsheet_id": ss_id, "worksheet_name": "Employees", "entity_type": "employees"},
     ).json()
     emp_src = client.post(
         "/api/v1/sheets-sync/sources",
-        headers=hdrs,
+        headers=ops_hdrs,
         json={
             "name": "Staff Roster",
             "event_id": None,
@@ -420,8 +432,8 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
             "deletion_policy": "soft_deactivate",
         },
     ).json()
-    client.post(f"/api/v1/sheets-sync/sources/{emp_src['id']}/initial-preview", headers=hdrs)
-    emp_app = client.post(f"/api/v1/sheets-sync/sources/{emp_src['id']}/initial-approve", headers=hdrs)
+    client.post(f"/api/v1/sheets-sync/sources/{emp_src['id']}/initial-preview", headers=ops_hdrs)
+    emp_app = client.post(f"/api/v1/sheets-sync/sources/{emp_src['id']}/initial-approve", headers=ops_hdrs)
     assert emp_app.status_code == 200
 
     db_session.expire_all()
@@ -436,6 +448,7 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
 ):
     secret = sheets_env
     hdrs = auth_headers(client)
+    ops_hdrs = ops_headers(client, secret)
     event = db_session.execute(select(Event)).scalar_one()
     chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
     ftype = db_session.execute(select(FollowupType).order_by(FollowupType.id).limit(1)).scalar_one()
@@ -467,12 +480,12 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
 
     insp = client.post(
         "/api/v1/sheets-sync/inspect",
-        headers=hdrs,
+        headers=ops_hdrs,
         json={"spreadsheet_id": ss_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"},
     ).json()
     src = client.post(
         "/api/v1/sheets-sync/sources",
-        headers=hdrs,
+        headers=ops_hdrs,
         json={
             "name": "Manual Protection Sheet",
             "event_id": event.id,
@@ -487,8 +500,8 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
             "deletion_policy": "soft_deactivate",
         },
     ).json()
-    client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-preview", headers=hdrs)
-    app_resp = client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-approve", headers=hdrs)
+    client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-preview", headers=ops_hdrs)
+    app_resp = client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-approve", headers=ops_hdrs)
     assert app_resp.status_code == 200
     assert app_resp.json()["rows_inserted"] == 3
 
@@ -675,3 +688,616 @@ def test_service_account_raw_base64_urlsafe_bom_and_invalid_credential_parsing(m
     with pytest.raises(BadRequestException):
         _parse_service_account_info()
     get_settings.cache_clear()
+
+
+def test_spreadsheet_id_extraction_guest_tracker_lookup_and_clear_google_errors(
+    client, sheets_env
+):
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+
+    # 1. Raw ID, URL with /edit#gid=0, query params, and whitespace all extract cleanly
+    expected_id = "1Rlv-8tN8KhWx1wqv6wLjTZVLog6WcGKWYmvJKbrbJUTE"
+    assert extract_spreadsheet_id(expected_id) == expected_id
+    assert extract_spreadsheet_id(f"  https://docs.google.com/spreadsheets/d/{expected_id}/edit?usp=sharing#gid=0  ") == expected_id
+    assert extract_spreadsheet_id(f"https://docs.google.com/spreadsheets/d/{expected_id}/") == expected_id
+
+    # 2. Case/whitespace insensitive Guest Tracker worksheet lookup + row 23 auto-detection via full URL
+    fake = FakeGoogleSheetsClient(
+        spreadsheets={
+            expected_id: {
+                "title": "PSM HNI Invite Tracker",
+                "sheets": {
+                    "Summary": [["Info"]],
+                    "Guest Tracker": _guest_tracker_grid(
+                        [
+                            [
+                                "CUST-777",
+                                "Lakshmi Narayanan",
+                                "9840123456",
+                                "New HNI",
+                                "Chromepet",
+                                "Kavitha Ramesh",
+                                12.5,
+                                0.5,
+                                0,
+                                "Attended",
+                                "Morning",
+                                "",
+                                "",
+                            ]
+                        ]
+                    ),
+                },
+            }
+        }
+    )
+    set_google_sheets_client_override(fake)
+    ops_hdrs = ops_headers(client, sheets_env)
+
+    inspect_resp = client.post(
+        "/api/v1/sheets-sync/inspect",
+        headers=ops_hdrs,
+        json={
+            "spreadsheet_id": f"https://docs.google.com/spreadsheets/d/{expected_id}/edit#gid=0",
+            "worksheet_name": " guest tracker ",
+            "entity_type": "guest_tracker",
+        },
+    )
+    assert inspect_resp.status_code == 200, inspect_resp.text
+    body = inspect_resp.json()
+    assert body["spreadsheet_id"] == expected_id
+    assert body["selected_worksheet"] == "Guest Tracker"
+    assert body["detected_header_row"] == 23
+    assert body["suggested_mapping"].get("customer_name") == "C::Customers Name"
+    assert body["suggested_mapping"].get("external_customer_id") == "B::Cust ID"
+
+    # 3. Direct GoogleSheetsClient error differentiation (404 metadata vs 404 range vs 400 xlsx vs 403 disabled)
+    gs_client = GoogleSheetsClient()
+
+    def _raise_http_error(status_code: int, message: str, api_status: str):
+        payload = json.dumps(
+            {"error": {"code": status_code, "message": message, "status": api_status}}
+        ).encode("utf-8")
+        raise HttpError(resp=Response({"status": str(status_code)}), content=payload)
+
+    with pytest.raises(BadRequestException) as meta_404:
+        gs_client._execute_with_retry(
+            lambda: _raise_http_error(404, "Requested entity was not found.", "NOT_FOUND"),
+            context="spreadsheet_metadata",
+            target=expected_id,
+        )
+    assert "was not found or is not shared with the configured Service Account" in meta_404.value.detail
+    assert "Google API 404" in meta_404.value.detail
+
+    with pytest.raises(BadRequestException) as range_404:
+        gs_client._execute_with_retry(
+            lambda: _raise_http_error(404, "Requested entity was not found.", "NOT_FOUND"),
+            context="worksheet_range",
+            target="Guest Tracker",
+        )
+    assert "Worksheet tab or range" in range_404.value.detail
+    assert "was not found or is not shared" not in range_404.value.detail
+
+    with pytest.raises(BadRequestException) as xlsx_400:
+        gs_client._execute_with_retry(
+            lambda: _raise_http_error(
+                400, "This operation is not supported for this document", "FAILED_PRECONDITION"
+            ),
+            context="spreadsheet_metadata",
+            target=expected_id,
+        )
+    assert "uploaded Excel (.xlsx) workbook" in xlsx_400.value.detail
+    assert "Save as Google Sheets" in xlsx_400.value.detail
+
+    with pytest.raises(BadRequestException) as disabled_403:
+        gs_client._execute_with_retry(
+            lambda: _raise_http_error(
+                403,
+                "Google Sheets API has not been used in project 502559507227 before or it is disabled.",
+                "PERMISSION_DENIED",
+            ),
+            context="spreadsheet_metadata",
+            target=expected_id,
+        )
+    assert "Google Sheets API is not enabled" in disabled_403.value.detail
+
+
+def test_soft_deactivated_customers_and_invitations_excluded_from_active_lists_and_reports_preserving_history(
+    client, db_session, sheets_env
+):
+    secret = sheets_env
+    hdrs = auth_headers(client)
+    ops_hdrs = ops_headers(client, secret)
+    event = db_session.execute(select(Event)).scalar_one()
+    chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
+    padi = db_session.execute(select(Branch).where(Branch.branch_code == "PAD")).scalar_one()
+
+    emp = Employee(
+        employee_code="EMP-SOFT-01",
+        employee_name="Lakshmi Sundar",
+        normalized_name="lakshmi sundar",
+        current_branch_id=chromepet.id,
+        is_active=True,
+    )
+    db_session.add(emp)
+    db_session.commit()
+
+    baseline_dash = client.get("/api/v1/reports/dashboard", headers=hdrs).json()
+    base_kpis = baseline_dash["kpis"]
+    base_chr = next(r for r in baseline_dash["source_progress"] if r["source"] == "Chromepet")
+
+    ss_id = "test-soft-filter-sheet"
+    fake = FakeGoogleSheetsClient({
+        ss_id: {
+            "title": "PSM Active Filter Test",
+            "sheets": {
+                "Guest Tracker": _guest_tracker_grid([
+                    ["SOFT-001", "Archived Prospect", "9840700001", "New HNI", "Chromepet", "Lakshmi Sundar", "100", "2", "0", None, None, None, None],
+                    ["SOFT-002", "Active Prospect", "9840700002", "New HNI", "Padi", "Lakshmi Sundar", "200", "3", "0", None, None, None, None],
+                ])
+            },
+        }
+    })
+    set_google_sheets_client_override(fake)
+
+    insp = client.post(
+        "/api/v1/sheets-sync/inspect",
+        headers=ops_hdrs,
+        json={"spreadsheet_id": ss_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"},
+    ).json()
+    src = client.post(
+        "/api/v1/sheets-sync/sources",
+        headers=ops_hdrs,
+        json={
+            "name": "Active Filter Sheet",
+            "event_id": event.id,
+            "spreadsheet_id": ss_id,
+            "worksheet_name": "Guest Tracker",
+            "entity_type": "guest_tracker",
+            "header_row_index": 23,
+            "data_start_row": 24,
+            "column_mapping": insp["suggested_mapping"],
+            "sync_enabled": True,
+            "conflict_policy": "preserve_manual",
+            "deletion_policy": "soft_deactivate",
+        },
+    ).json()
+    client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-preview", headers=ops_hdrs)
+    approve = client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-approve", headers=ops_hdrs)
+    assert approve.status_code == 200
+    assert approve.json()["rows_inserted"] == 2
+
+    cust1 = db_session.execute(select(Customer).where(Customer.external_customer_id == "SOFT-001")).scalar_one()
+    inv1 = db_session.execute(select(Invitation).where(Invitation.customer_id == cust1.id)).scalar_one()
+    # Mark SOFT-001 Confirmed via API so confirmed KPIs reflect the change before deactivation
+    client.patch(f"/api/v1/invitations/{inv1.id}", headers=hdrs, json={"invitation_status": "Confirmed"})
+    # Record an eligible cross-branch purchase for SOFT-001 to ensure historical sales credit survives deactivation
+    create_purchase_record(
+        db_session,
+        payload=PurchaseCreate(
+            event_id=event.id,
+            invoice_number="INV-SOFT-HIST-1",
+            invoice_date=event.start_date,
+            purchasing_branch_id=padi.id,
+            customer_id=cust1.id,
+            total_amount=Decimal("250000.00"),
+            net_amount=Decimal("250000.00"),
+            gold_weight=Decimal("25.000"),
+            diamond_cts=Decimal("0.000"),
+            silver_weight=Decimal("0.000"),
+        ),
+        user_id=1,
+    )
+
+    mid_dash = client.get("/api/v1/reports/dashboard", headers=hdrs).json()
+    assert mid_dash["kpis"]["total_customers"] == base_kpis["total_customers"] + 2
+    assert mid_dash["kpis"]["total_invited"] == base_kpis["total_invited"] + 2
+    assert mid_dash["kpis"]["confirmed_customers"] == base_kpis["confirmed_customers"] + 1
+    assert mid_dash["kpis"]["eligible_purchase_count"] == base_kpis["eligible_purchase_count"] + 1
+
+    # Remove SOFT-001 from sheet -> scheduled reconciliation soft-deactivates it
+    fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = _guest_tracker_grid([
+        ["SOFT-002", "Active Prospect", "9840700002", "New HNI", "Padi", "Lakshmi Sundar", "200", "3", "0", None, None, None, None],
+    ])
+    rec = client.post(
+        "/api/v1/sheets-sync/reconcile-scheduled",
+        headers={"X-HNA-Webhook-Secret": secret},
+        json={},
+    )
+    assert rec.status_code == 200
+    assert rec.json()["reconciled_sources"] == 1
+
+    # Active lists & reports must exclude SOFT-001, while SOFT-002 remains active
+    assert client.get("/api/v1/customers?search=SOFT-001", headers=hdrs).json()["total"] == 0
+    assert client.get("/api/v1/invitations?search=SOFT-001", headers=hdrs).json()["total"] == 0
+    assert client.get("/api/v1/customers?search=SOFT-002", headers=hdrs).json()["total"] == 1
+    assert client.get("/api/v1/invitations?search=SOFT-002", headers=hdrs).json()["total"] == 1
+
+    # Historical records remain preserved in DB and accessible via include_inactive=true
+    assert client.get("/api/v1/customers?search=SOFT-001&include_inactive=true", headers=hdrs).json()["total"] == 1
+    assert client.get("/api/v1/invitations?search=SOFT-001&include_inactive=true", headers=hdrs).json()["total"] == 1
+
+    after_dash = client.get("/api/v1/reports/dashboard", headers=hdrs).json()
+    assert after_dash["kpis"]["total_customers"] == base_kpis["total_customers"] + 1
+    assert after_dash["kpis"]["total_invited"] == base_kpis["total_invited"] + 1
+    assert after_dash["kpis"]["confirmed_customers"] == base_kpis["confirmed_customers"]
+    assert after_dash["kpis"]["eligible_purchase_count"] == base_kpis["eligible_purchase_count"] + 1
+    after_chr = next(r for r in after_dash["source_progress"] if r["source"] == "Chromepet")
+    assert after_chr["invited"] == base_chr["invited"]
+
+    inv_rep = client.get("/api/v1/reports/invitations", headers=hdrs).json()
+    rep_cids = {r["cust_id"] for r in inv_rep["rows"]}
+    assert "SOFT-001" not in rep_cids
+    assert "SOFT-002" in rep_cids
+
+    purch_rep = client.get("/api/v1/reports/purchase-attributions", headers=hdrs).json()
+    assert any(r["invoice_number"] == "INV-SOFT-HIST-1" for r in purch_rep["rows"])
+
+
+def test_background_scheduler_resilience_isolation_db_rollback_recovery_and_worker_lock(
+    client, db_session, sheets_env, monkeypatch
+):
+    from sqlalchemy.orm import sessionmaker
+
+    hdrs = ops_headers(client, sheets_env)
+    event = db_session.execute(select(Event)).scalar_one()
+    chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
+
+    emp = Employee(
+        employee_code="EMP-RES-01",
+        employee_name="Sathish Kumar",
+        normalized_name="sathish kumar",
+        current_branch_id=chromepet.id,
+        is_active=True,
+    )
+    db_session.add(emp)
+    db_session.commit()
+
+    ss_fail_id = "sheet-resilience-one"
+    ss_ok_id = "sheet-resilience-two"
+
+    base_client = FakeGoogleSheetsClient({
+        ss_fail_id: {
+            "title": "Source One",
+            "sheets": {
+                "Guest Tracker": _guest_tracker_grid([
+                    ["RES-001", "Initial Guest One", "9840800001", "New HNI", "Chromepet", "Sathish Kumar", "50", "1", "0", None, None, None, None],
+                ])
+            },
+        },
+        ss_ok_id: {
+            "title": "Source Two",
+            "sheets": {
+                "Employees": [
+                    ["Employee Code", "Employee Name", "Branch", "Designation", "Mobile", "Active"],
+                    ["EMP-RES-01", "Sathish Kumar", "CHR", "Advisor", "9840800010", "Yes"],
+                ]
+            },
+        },
+    })
+    set_google_sheets_client_override(base_client)
+
+    # Register & approve both sources
+    insp1 = client.post("/api/v1/sheets-sync/inspect", headers=hdrs, json={"spreadsheet_id": ss_fail_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"}).json()
+    src1 = client.post("/api/v1/sheets-sync/sources", headers=hdrs, json={
+        "name": "Resilience Guests", "event_id": event.id, "spreadsheet_id": ss_fail_id, "worksheet_name": "Guest Tracker",
+        "entity_type": "guest_tracker", "header_row_index": 23, "data_start_row": 24,
+        "column_mapping": insp1["suggested_mapping"], "sync_enabled": True,
+        "conflict_policy": "preserve_manual", "deletion_policy": "soft_deactivate",
+    }).json()
+    client.post(f"/api/v1/sheets-sync/sources/{src1['id']}/initial-preview", headers=hdrs)
+    assert client.post(f"/api/v1/sheets-sync/sources/{src1['id']}/initial-approve", headers=hdrs).status_code == 200
+
+    insp2 = client.post("/api/v1/sheets-sync/inspect", headers=hdrs, json={"spreadsheet_id": ss_ok_id, "worksheet_name": "Employees", "entity_type": "employees"}).json()
+    src2 = client.post("/api/v1/sheets-sync/sources", headers=hdrs, json={
+        "name": "Resilience Employees", "event_id": None, "spreadsheet_id": ss_ok_id, "worksheet_name": "Employees",
+        "entity_type": "employees", "header_row_index": 1, "data_start_row": 2,
+        "column_mapping": insp2["suggested_mapping"], "sync_enabled": True,
+        "conflict_policy": "sheet_wins", "deletion_policy": "soft_deactivate",
+    }).json()
+    client.post(f"/api/v1/sheets-sync/sources/{src2['id']}/initial-preview", headers=hdrs)
+    assert client.post(f"/api/v1/sheets-sync/sources/{src2['id']}/initial-approve", headers=hdrs).status_code == 200
+
+    # Add a new row in Source 2 and a new row in Source 1
+    base_client.spreadsheets[ss_fail_id]["sheets"]["Guest Tracker"] = _guest_tracker_grid([
+        ["RES-001", "Initial Guest One", "9840800001", "New HNI", "Chromepet", "Sathish Kumar", "50", "1", "0", None, None, None, None],
+        ["RES-002", "Recovered Guest Two", "9840800002", "New HNI", "Chromepet", "Sathish Kumar", "75", "1", "0", None, None, None, None],
+    ])
+    base_client.spreadsheets[ss_ok_id]["sheets"]["Employees"].append(
+        ["EMP-RES-02", "Priya Menon", "CHR", "Advisor", "9840800020", "Yes"]
+    )
+
+    # Track session open/close balance to verify all sessions close cleanly even on errors
+    raw_factory = sessionmaker(bind=db_session.get_bind(), autocommit=False, autoflush=False)
+    session_counts = {"opened": 0, "closed": 0}
+
+    class _CountingSessionWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.close()
+
+        def close(self):
+            session_counts["closed"] += 1
+            self._inner.close()
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+    def tracked_factory():
+        session_counts["opened"] += 1
+        return _CountingSessionWrapper(raw_factory())
+
+    # 1. Temporary Google API outage on Source 1 must NOT block Source 2
+    class _FlakySheetsClient(FakeGoogleSheetsClient):
+        def __init__(self, inner):
+            super().__init__(inner.spreadsheets)
+            self.fail_sid = ss_fail_id
+
+        def get_sheet_values(self, spreadsheet_id: str, worksheet_name: str, value_range=None):
+            if spreadsheet_id == self.fail_sid:
+                raise BadRequestException("Temporary Google Sheets API 503 outage")
+            return super().get_sheet_values(spreadsheet_id, worksheet_name, value_range)
+
+    flaky = _FlakySheetsClient(base_client)
+    res1 = _run_reconcile_cycle(tracked_factory, sheets_client=flaky)
+    assert res1["leader"] is True
+    assert src2["id"] in res1["succeeded"]
+    assert src1["id"] in res1["failed"]
+    assert "Temporary Google Sheets API 503 outage" in res1["failed"][src1["id"]]
+    assert session_counts["opened"] == session_counts["closed"]
+
+    db_session.expire_all()
+    s1_err = db_session.get(SheetSyncSource, src1["id"])
+    assert s1_err.last_sync_status == "error"
+    assert "Temporary Google Sheets API 503 outage" in (s1_err.last_error_message or "")
+    # Healthy source synced its new employee independently!
+    assert db_session.execute(select(Employee).where(Employee.employee_code == "EMP-RES-02")).scalar_one_or_none() is not None
+    # Error run persisted in audit trail
+    err_runs = db_session.execute(
+        select(SheetSyncRun).where(SheetSyncRun.sync_source_id == src1["id"], SheetSyncRun.status == "error")
+    ).scalars().all()
+    assert len(err_runs) == 1
+
+    # 2. Database exception mid-transaction for Source 1 rolls back cleanly and still lets Source 2 finish
+    base_client.spreadsheets[ss_ok_id]["sheets"]["Employees"].append(
+        ["EMP-RES-03", "Karthik Raja", "CHR", "Advisor", "9840800030", "Yes"]
+    )
+    import app.main as main_mod
+    real_reconcile = main_mod.reconcile_source
+
+    def _db_boom_reconcile(db, *, source_id, trigger_source="scheduler", user_id=None, client=None):
+        if source_id == src1["id"]:
+            # Dirty the session before failing to confirm isolated rollback protects src2
+            db.add(Employee(employee_code="EMP-DIRTY-ROLLBACK", employee_name="Should Not Commit", normalized_name="should not commit"))
+            db.flush()
+            raise RuntimeError("Simulated mid-transaction DB failure")
+        return real_reconcile(db, source_id=source_id, trigger_source=trigger_source, user_id=user_id, client=client)
+
+    monkeypatch.setattr(main_mod, "reconcile_source", _db_boom_reconcile)
+    res_db_err = _run_reconcile_cycle(tracked_factory, sheets_client=base_client)
+    assert src1["id"] in res_db_err["failed"]
+    assert src2["id"] in res_db_err["succeeded"]
+    assert session_counts["opened"] == session_counts["closed"]
+    db_session.expire_all()
+    # Uncommitted flushed change from failed source must be rolled back completely!
+    assert db_session.execute(select(Employee).where(Employee.employee_code == "EMP-DIRTY-ROLLBACK")).scalar_one_or_none() is None
+    assert db_session.execute(select(Employee).where(Employee.employee_code == "EMP-RES-03")).scalar_one_or_none() is not None
+
+    # 3. Recovery cycle after transient outages clears error status & avoids duplicates
+    monkeypatch.setattr(main_mod, "reconcile_source", real_reconcile)
+    res_recover = _run_reconcile_cycle(tracked_factory, sheets_client=base_client)
+    assert res_recover["succeeded"] == [src1["id"], src2["id"]]
+    assert res_recover["failed"] == {}
+    assert session_counts["opened"] == session_counts["closed"]
+    db_session.expire_all()
+    s1_recovered = db_session.get(SheetSyncSource, src1["id"])
+    assert s1_recovered.last_sync_status == "synced"
+    assert s1_recovered.last_error_message is None
+    assert db_session.execute(select(Customer).where(Customer.external_customer_id == "RES-002")).scalar_one_or_none() is not None
+
+    # 4. PostgreSQL advisory lock coordination prevents duplicate runs across multiple Uvicorn workers
+    sql_calls: list[str] = []
+
+    class _FakePgConn:
+        def __init__(self, acquire_result: bool):
+            self.acquire_result = acquire_result
+            self.closed = False
+
+        def execute(self, stmt, _params=None):
+            sql = str(stmt)
+            sql_calls.append(sql)
+            res = type("_Res", (), {})()
+            if "pg_try_advisory_lock" in sql:
+                res.scalar = lambda: self.acquire_result
+            else:
+                res.scalar = lambda: 1
+            return res
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _FakePgDialect:
+        name = "postgresql"
+
+    class _FakePgEngine:
+        dialect = _FakePgDialect()
+
+        def __init__(self, acquire_result: bool):
+            self.acquire_result = acquire_result
+            self.conns: list[_FakePgConn] = []
+
+        def connect(self):
+            c = _FakePgConn(self.acquire_result)
+            self.conns.append(c)
+            return c
+
+    non_leader_engine = _FakePgEngine(acquire_result=False)
+    non_leader_lock = _PostgresSchedulerLeaderLock(non_leader_engine)
+    res_skipped = _run_reconcile_cycle(tracked_factory, sheets_client=base_client, leader_lock=non_leader_lock)
+    assert res_skipped == {"leader": False, "sources_checked": 0, "succeeded": [], "failed": {}}
+    assert non_leader_engine.conns[0].closed is True
+
+    leader_engine = _FakePgEngine(acquire_result=True)
+    leader_lock = _PostgresSchedulerLeaderLock(leader_engine)
+    res_leader = _run_reconcile_cycle(tracked_factory, sheets_client=base_client, leader_lock=leader_lock)
+    assert res_leader["leader"] is True
+    assert res_leader["succeeded"] == [src1["id"], src2["id"]]
+    assert any("pg_try_advisory_lock" in s for s in sql_calls)
+    leader_lock.release()
+    assert any("pg_advisory_unlock" in s for s in sql_calls)
+    assert leader_engine.conns[0].closed is True
+
+
+def test_backend_managed_config_locks_frontend_endpoints_validates_startup_and_protects_blank_overwrites(
+    client, db_session, sheets_env, monkeypatch
+):
+    secret = sheets_env
+    user_hdrs = auth_headers(client)
+    ops_hdrs = ops_headers(client, secret)
+    event = db_session.execute(select(Event)).scalar_one()
+    chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
+
+    emp = Employee(
+        employee_code="EMP-MGT-01",
+        employee_name="Anand Kumar",
+        normalized_name="anand kumar",
+        current_branch_id=chromepet.id,
+        is_active=True,
+    )
+    db_session.add(emp)
+    db_session.commit()
+
+    # 1. Ordinary frontend user JWT MUST be blocked (403) from all sheet configuration/modification endpoints
+    assert client.post("/api/v1/sheets-sync/inspect", headers=user_hdrs, json={"spreadsheet_id": "abcde"}).status_code == 403
+    assert client.get("/api/v1/sheets-sync/sources", headers=user_hdrs).status_code == 403
+    assert (
+        client.post(
+            "/api/v1/sheets-sync/sources",
+            headers=user_hdrs,
+            json={"name": "Rogue", "spreadsheet_id": "abcde", "worksheet_name": "Guest Tracker"},
+        ).status_code
+        == 403
+    )
+    assert client.patch("/api/v1/sheets-sync/sources/1", headers=user_hdrs, json={"sync_enabled": False}).status_code == 403
+    assert client.post("/api/v1/sheets-sync/sources/1/initial-preview", headers=user_hdrs).status_code == 403
+    assert client.post("/api/v1/sheets-sync/sources/1/initial-approve", headers=user_hdrs).status_code == 403
+    assert client.post("/api/v1/sheets-sync/sources/1/reconcile", headers=user_hdrs).status_code == 403
+
+    # Read-only status & live-revision remain accessible to frontend users without returning mutable config
+    st_resp = client.get("/api/v1/sheets-sync/status", headers=user_hdrs)
+    assert st_resp.status_code == 200
+    assert st_resp.json()["sources"] == []
+    rev_resp = client.get("/api/v1/sheets-sync/live-revision", headers=user_hdrs)
+    assert rev_resp.status_code == 200
+    assert rev_resp.json()["poll_interval_seconds"] == 30
+
+    # 2. Seed existing persisted source matching HNA_GOOGLE_* env vars
+    ss_id = "1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM"
+    fake = FakeGoogleSheetsClient({
+        ss_id: {
+            "title": "PSM HNI Invite Tracker",
+            "sheets": {
+                "Guest Tracker": _guest_tracker_grid([
+                    ["MGT-001", "Original Customer", "9840900001", "New HNI", "Chromepet", "Anand Kumar", "150", "3.5", "20", "Attended", "Morning", "", ""],
+                ])
+            },
+        }
+    })
+    set_google_sheets_client_override(fake)
+
+    insp = client.post(
+        "/api/v1/sheets-sync/inspect",
+        headers=ops_hdrs,
+        json={"spreadsheet_id": ss_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"},
+    ).json()
+    src = client.post(
+        "/api/v1/sheets-sync/sources",
+        headers=ops_hdrs,
+        json={
+            "name": "PSM HNI Invite Tracker — Guest Tracker",
+            "event_id": event.id,
+            "spreadsheet_id": ss_id,
+            "worksheet_name": "Guest Tracker",
+            "entity_type": "guest_tracker",
+            "header_row_index": 23,
+            "data_start_row": 24,
+            "column_mapping": insp["suggested_mapping"],
+            "sync_enabled": True,
+            "conflict_policy": "preserve_manual",
+            "deletion_policy": "soft_deactivate",
+        },
+    ).json()
+    client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-preview", headers=ops_hdrs)
+    assert client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-approve", headers=ops_hdrs).status_code == 200
+
+    # Validate managed env config matches existing source without duplicating or resetting
+    monkeypatch.setenv("HNA_GOOGLE_SPREADSHEET_ID", ss_id)
+    monkeypatch.setenv("HNA_GOOGLE_WORKSHEET", "Guest Tracker")
+    monkeypatch.setenv("HNA_GOOGLE_HEADER_ROW", "23")
+    get_settings.cache_clear()
+    val = validate_managed_sheets_config(db_session)
+    assert val["validated"] is True
+    assert val["source_id"] == src["id"]
+    assert len(db_session.execute(select(SheetSyncSource)).scalars().all()) == 1
+
+    # Mismatch in HNA_GOOGLE_HEADER_ROW or HNA_GOOGLE_SPREADSHEET_ID raises ValueError loudly at startup
+    monkeypatch.setenv("HNA_GOOGLE_HEADER_ROW", "1")
+    get_settings.cache_clear()
+    with pytest.raises(ValueError, match="HNA_GOOGLE_HEADER_ROW"):
+        validate_managed_sheets_config(db_session)
+
+    monkeypatch.setenv("HNA_GOOGLE_HEADER_ROW", "23")
+    monkeypatch.setenv("HNA_GOOGLE_SPREADSHEET_ID", "wrong-id-999")
+    get_settings.cache_clear()
+    with pytest.raises(ValueError, match="does not match existing persisted source"):
+        validate_managed_sheets_config(db_session)
+    monkeypatch.setenv("HNA_GOOGLE_SPREADSHEET_ID", ss_id)
+    get_settings.cache_clear()
+
+    # 3. Blank sheet cells on update must NOT wipe valid metal weights, mobile, category, or time slots;
+    # duplicate Cust ID rows in sheet snapshot are safely skipped without duplicating customers
+    fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = _guest_tracker_grid([
+        ["MGT-001", "Original Customer Updated", "", "", "Chromepet", "Anand Kumar", "", "", "", "Attended", "", "", ""],
+        ["MGT-001", "Duplicate Paste Row Ignored", "9840999999", "Other", "Padi", "Anand Kumar", "999", "9", "9", "", "", "", ""],
+        [],  # completely blank row must be ignored silently
+    ])
+    rec = client.post(
+        "/api/v1/sheets-sync/reconcile-scheduled",
+        headers={"X-HNA-Webhook-Secret": secret},
+        json={},
+    )
+    assert rec.status_code == 200
+    assert rec.json()["reconciled_sources"] == 1
+    db_session.expire_all()
+
+    cust = db_session.execute(select(Customer).where(Customer.external_customer_id == "MGT-001")).scalar_one()
+    assert cust.customer_name == "Original Customer Updated"
+    assert cust.mobile_number == "9840900001"
+    assert cust.customer_category == "New HNI"
+    assert cust.gold_weight == Decimal("150.000")
+    assert cust.diamond_cts == Decimal("3.500")
+    assert cust.silver_weight == Decimal("20.000")
+    att = db_session.execute(
+        select(EventAttendance).join(Invitation).where(Invitation.customer_id == cust.id)
+    ).scalar_one()
+    assert att.time_slot == "Morning"
+
+    dup_logs = db_session.execute(
+        select(SheetSyncRowLog).where(SheetSyncRowLog.error_code == "DUPLICATE_IN_SHEET")
+    ).scalars().all()
+    assert len(dup_logs) == 1
+
+
+

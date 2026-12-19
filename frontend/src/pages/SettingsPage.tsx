@@ -10,7 +10,6 @@ import {
   LogOut,
   Pencil,
   Plus,
-  RefreshCw,
   Search,
   Upload,
   Users,
@@ -658,20 +657,13 @@ export const SettingsPage: React.FC = () => {
           )}
         </Card>
 
-        {/* 4. Real-Time Google Sheets & Excel Import */}
+        {/* 4. Excel Import / Export */}
         <Card
-          title="Google Sheets Live Sync & Excel Export"
-          subtitle="Connect continuously updated Google Sheets or upload/download Excel workbooks"
+          title="Excel Import / Export"
+          subtitle="Upload or download HNA customer Excel workbooks"
           actions={<FileSpreadsheet className="w-4 h-4 text-gold-600" />}
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            <Link
-              to="/sheets-sync"
-              className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium bg-gold-600 hover:bg-gold-700 text-white rounded-md"
-            >
-              <RefreshCw className="w-4 h-4" />
-              Google Sheets Sync
-            </Link>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <Link
               to="/imports"
               className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md"

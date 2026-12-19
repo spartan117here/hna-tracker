@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 
 
 class SheetInspectRequest(BaseModel):
-    spreadsheet_id: str = Field(..., min_length=5, max_length=128)
+    spreadsheet_id: str = Field(..., min_length=5, max_length=512)
     worksheet_name: Optional[str] = Field(None, max_length=150)
     entity_type: Literal["guest_tracker", "employees", "followups", "purchases", "custom"] = "guest_tracker"
     header_row_index: Optional[int] = Field(None, ge=1, le=200)
@@ -14,7 +14,7 @@ class SheetInspectRequest(BaseModel):
 class SheetSyncSourceCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
     event_id: Optional[int] = None
-    spreadsheet_id: str = Field(..., min_length=5, max_length=128)
+    spreadsheet_id: str = Field(..., min_length=5, max_length=512)
     worksheet_name: str = Field(..., min_length=1, max_length=150)
     entity_type: Literal["guest_tracker", "employees", "followups", "purchases", "custom"] = "guest_tracker"
     header_row_index: int = Field(default=1, ge=1, le=200)
@@ -123,5 +123,7 @@ class LiveSyncRevisionOut(BaseModel):
     last_synced_at: Optional[datetime] = None
     last_run_status: Optional[str] = None
     last_run_type: Optional[str] = None
+    last_sync_status: Optional[str] = None
+    last_error_message: Optional[str] = None
     sync_enabled: bool
     poll_interval_seconds: int

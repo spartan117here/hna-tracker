@@ -477,113 +477,14 @@ export interface DashboardResponse {
   }[];
 }
 
-export interface SheetSyncSource {
-  id: number;
-  name: string;
-  event_id?: number | null;
-  spreadsheet_id: string;
-  worksheet_name: string;
-  entity_type: "guest_tracker" | "employees" | "followups" | "purchases" | "custom";
-  header_row_index: number;
-  data_start_row: number;
-  column_mapping: Record<string, string>;
-  sync_enabled: boolean;
-  initial_sync_approved: boolean;
-  conflict_policy: "preserve_manual" | "sheet_wins";
-  deletion_policy: "soft_deactivate" | "flag_reconciliation" | "ignore";
-  last_synced_at?: string | null;
-  last_reconciled_at?: string | null;
-  last_sync_status: string;
-  last_error_message?: string | null;
-  webhook_event_count: number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface SheetSyncRowLog {
-  id: number;
-  sync_run_id: number;
-  sync_source_id: number;
-  sheet_row_number: number;
-  business_key?: string | null;
-  action: string;
-  severity: string;
-  error_code?: string | null;
-  message?: string | null;
-  retry_status: string;
-  retried_at?: string | null;
-  created_at: string;
-}
-
-export interface SheetSyncRun {
-  id: number;
-  sync_source_id: number;
-  event_id?: number | null;
-  run_type: string;
-  trigger_source: string;
-  idempotency_key?: string | null;
-  status: string;
-  rows_scanned: number;
-  rows_inserted: number;
-  rows_updated: number;
-  rows_unchanged: number;
-  rows_soft_deactivated: number;
-  rows_skipped_conflict: number;
-  rows_failed: number;
-  preview_payload?: {
-    rows: {
-      row_number: number;
-      business_key?: string | null;
-      proposed_action: string;
-      errors: { severity: string; code: string; message: string }[];
-      warnings: { severity: string; code: string; message: string }[];
-      normalized: Record<string, unknown>;
-    }[];
-  } | null;
-  summary_payload: Record<string, number | boolean | null>;
-  error_message?: string | null;
-  started_at: string;
-  completed_at?: string | null;
-  row_logs?: SheetSyncRowLog[];
-}
-
-export interface SheetInspectResponse {
-  spreadsheet_id: string;
-  spreadsheet_title: string;
-  worksheets: { sheet_id?: number; title: string; row_count: number; column_count: number }[];
-  selected_worksheet: string;
-  entity_type: "guest_tracker" | "employees" | "followups" | "purchases" | "custom";
-  detected_header_row: number;
-  suggested_data_start_row: number;
-  total_non_empty_rows: number;
-  columns: { column_letter: string; column_index: number; header: string; key: string }[];
-  suggested_mapping: Record<string, string | null>;
-  sample_rows: { row_number: number; values: Record<string, unknown> }[];
-}
-
-export interface GoogleSheetsSyncStatus {
-  service_account_configured: boolean;
-  auth_source: string;
-  service_account_hint?: string | null;
-  configuration_error?: string | null;
-  webhook_secret_configured: boolean;
-  sync_enabled: boolean;
-  revision: string;
-  active_sources_count: number;
-  last_synced_at?: string | null;
-  last_run_status?: string | null;
-  last_run_type?: string | null;
-  reconcile_interval_seconds: number;
-  poll_interval_seconds: number;
-  sources: SheetSyncSource[];
-}
-
 export interface LiveSyncRevision {
   revision: string;
   active_sources_count: number;
   last_synced_at?: string | null;
   last_run_status?: string | null;
   last_run_type?: string | null;
+  last_sync_status?: string | null;
+  last_error_message?: string | null;
   sync_enabled: boolean;
   poll_interval_seconds: number;
 }

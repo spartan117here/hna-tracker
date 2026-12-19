@@ -53,6 +53,7 @@ def get_dashboard_summary(
 
     inv_stmt = (
         select(Invitation)
+        .join(Invitation.customer)
         .options(
             joinedload(Invitation.customer),
             joinedload(Invitation.inviting_employee),
@@ -60,7 +61,11 @@ def get_dashboard_summary(
             joinedload(Invitation.attendance_records),
             joinedload(Invitation.followups),
         )
-        .where(Invitation.event_id == event.id)
+        .where(
+            Invitation.event_id == event.id,
+            Invitation.is_active.is_(True),
+            Customer.is_active.is_(True),
+        )
     )
     if scoped_branch_id is not None:
         inv_stmt = inv_stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
@@ -123,8 +128,13 @@ def get_dashboard_summary(
     all_event_invs = (
         db.execute(
             select(Invitation)
+            .join(Invitation.customer)
             .options(joinedload(Invitation.customer))
-            .where(Invitation.event_id == event.id)
+            .where(
+                Invitation.event_id == event.id,
+                Invitation.is_active.is_(True),
+                Customer.is_active.is_(True),
+            )
         )
         .unique()
         .scalars()
@@ -263,7 +273,7 @@ def get_dashboard_summary(
     total_customers = (
         len({inv.customer_id for inv in invitations})
         if (scoped_branch_id is not None or scoped_emp_id is not None)
-        else db.execute(select(func.count()).select_from(Customer)).scalar_one()
+        else db.execute(select(func.count()).select_from(Customer).where(Customer.is_active.is_(True))).scalar_one()
     )
     emp_count_stmt = select(func.count()).select_from(Employee).where(Employee.is_active.is_(True))
     if scoped_branch_id is not None:
@@ -368,12 +378,14 @@ def get_report(
     elif report_type in {"invitations", "customer-responses", "attendance", "metal-summary"}:
         stmt = (
             select(Invitation)
+            .join(Invitation.customer)
             .options(
                 joinedload(Invitation.customer),
                 joinedload(Invitation.inviting_employee),
                 joinedload(Invitation.inviting_branch),
                 joinedload(Invitation.attendance_records),
             )
+            .where(Invitation.is_active.is_(True), Customer.is_active.is_(True))
         )
         if dash["event"]:
             stmt = stmt.where(Invitation.event_id == dash["event"]["id"])

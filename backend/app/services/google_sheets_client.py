@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
@@ -15,6 +16,38 @@ from app.core.exceptions import BadRequestException
 logger = logging.getLogger("hna.google_sheets")
 
 SHEETS_READONLY_SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+_SPREADSHEET_URL_REGEX = re.compile(r"/spreadsheets/d/([A-Za-z0-9\-_]+)")
+
+
+def extract_spreadsheet_id(raw_value: str) -> str:
+    """Extract canonical Google Spreadsheet ID from either a bare ID or a full Google Sheets URL."""
+    cleaned = (raw_value or "").strip().strip("'\"")
+    if not cleaned:
+        raise BadRequestException("spreadsheet_id is required")
+    m = _SPREADSHEET_URL_REGEX.search(cleaned)
+    if m:
+        return m.group(1)
+    if "/" in cleaned or "?" in cleaned or "#" in cleaned:
+        candidate = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+        if candidate and not candidate.startswith("http"):
+            return candidate
+        raise BadRequestException(
+            "Invalid Google Spreadsheet URL or ID. Paste a valid Google Spreadsheet ID or docs.google.com/spreadsheets/d/... URL."
+        )
+    return cleaned
+
+
+def _extract_google_error_summary(exc: HttpError) -> tuple[str, str]:
+    raw_content = getattr(exc, "content", None)
+    if raw_content:
+        try:
+            text = raw_content.decode("utf-8", errors="replace") if isinstance(raw_content, bytes) else str(raw_content)
+            parsed = json.loads(text)
+            err_obj = parsed.get("error", {}) if isinstance(parsed, dict) else {}
+            return str(err_obj.get("status", "")), str(err_obj.get("message", "")).strip()
+        except Exception:
+            pass
+    return "", str(getattr(exc, "_get_reason", lambda: "")() or "").strip()
 
 
 class SheetsClientProtocol(Protocol):
@@ -154,7 +187,7 @@ class GoogleSheetsClient:
         creds = service_account.Credentials.from_service_account_info(info, scopes=SHEETS_READONLY_SCOPES)
         return build("sheets", "v4", credentials=creds, cache_discovery=False)
 
-    def _execute_with_retry(self, fn):
+    def _execute_with_retry(self, fn, *, context: str = "sheets_api", target: str = ""):
         last_exc: Optional[Exception] = None
         for attempt in range(self.max_retries):
             try:
@@ -165,13 +198,36 @@ class GoogleSheetsClient:
                     time.sleep(0.5 * (2**attempt))
                     last_exc = exc
                     continue
-                if status_code == 403:
+                err_status, google_msg = _extract_google_error_summary(exc)
+                suffix = f" (Google API {status_code}: {google_msg})" if google_msg else ""
+                if status_code == 400:
+                    if "not supported for this document" in google_msg.lower():
+                        raise BadRequestException(
+                            "This Google Drive file appears to be an uploaded Excel (.xlsx) workbook rather than a native Google Sheet. "
+                            "Open it in Google Sheets and use File -> Save as Google Sheets, then inspect the new Spreadsheet ID."
+                        ) from exc
                     raise BadRequestException(
-                        "Access denied reading Google Spreadsheet. Share the sheet as Viewer with the configured Google Service Account."
+                        f"Google Sheets API rejected request for {target or 'spreadsheet'}{suffix}."
+                    ) from exc
+                if status_code == 403:
+                    if "has not been used" in google_msg.lower() or "disabled" in google_msg.lower():
+                        raise BadRequestException(
+                            f"Google Sheets API is not enabled on the Service Account GCP project{suffix}."
+                        ) from exc
+                    raise BadRequestException(
+                        f"Access denied reading Google Spreadsheet. Share the sheet as Viewer with the configured Google Service Account{suffix}."
                     ) from exc
                 if status_code == 404:
-                    raise BadRequestException("Google Spreadsheet ID or worksheet range was not found.") from exc
-                raise BadRequestException(f"Google Sheets API error (HTTP {status_code or 'unknown'}).") from exc
+                    if context == "spreadsheet_metadata":
+                        raise BadRequestException(
+                            f"Google Spreadsheet '{target}' was not found or is not shared with the configured Service Account. "
+                            "Verify the Spreadsheet ID, ensure the sheet is shared as Viewer with the Service Account email, "
+                            f"and convert uploaded .xlsx files via File -> Save as Google Sheets.{suffix}"
+                        ) from exc
+                    raise BadRequestException(
+                        f"Worksheet tab or range {target} was not found in the Google Spreadsheet{suffix}."
+                    ) from exc
+                raise BadRequestException(f"Google Sheets API error (HTTP {status_code or 'unknown'}){suffix}.") from exc
             except BadRequestException:
                 raise
             except Exception as exc:
@@ -184,9 +240,7 @@ class GoogleSheetsClient:
             raise BadRequestException("Google Sheets API retry limit exceeded.") from last_exc
 
     def get_spreadsheet_metadata(self, spreadsheet_id: str) -> Dict[str, Any]:
-        sid = (spreadsheet_id or "").strip()
-        if not sid:
-            raise BadRequestException("spreadsheet_id is required")
+        sid = extract_spreadsheet_id(spreadsheet_id)
         service = self._build_service()
 
         def _call():
@@ -196,7 +250,7 @@ class GoogleSheetsClient:
                 .execute()
             )
 
-        meta = self._execute_with_retry(_call)
+        meta = self._execute_with_retry(_call, context="spreadsheet_metadata", target=sid)
         sheets = []
         for s in meta.get("sheets", []):
             props = s.get("properties", {})
@@ -219,10 +273,10 @@ class GoogleSheetsClient:
         worksheet_name: str,
         value_range: Optional[str] = None,
     ) -> List[List[Any]]:
-        sid = (spreadsheet_id or "").strip()
+        sid = extract_spreadsheet_id(spreadsheet_id)
         ws = (worksheet_name or "").strip()
-        if not sid or not ws:
-            raise BadRequestException("spreadsheet_id and worksheet_name are required")
+        if not ws:
+            raise BadRequestException("worksheet_name is required")
         escaped_ws = ws.replace("'", "''")
         target_range = f"'{escaped_ws}'!{value_range}" if value_range else f"'{escaped_ws}'"
         service = self._build_service()
@@ -235,7 +289,7 @@ class GoogleSheetsClient:
                 .execute()
             )
 
-        resp = self._execute_with_retry(_call)
+        resp = self._execute_with_retry(_call, context="worksheet_range", target=target_range)
         return resp.get("values", [])
 
 

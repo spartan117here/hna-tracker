@@ -68,8 +68,46 @@ def _verify_webhook_auth(
     )
 
 
+def _has_valid_operator_secret(
+    raw_body: bytes,
+    x_hna_webhook_secret: Optional[str],
+    x_hna_webhook_signature: Optional[str],
+) -> bool:
+    expected = (get_settings().GOOGLE_SHEETS_WEBHOOK_SECRET or "").strip()
+    if not expected:
+        return False
+    if x_hna_webhook_secret and hmac.compare_digest(x_hna_webhook_secret.strip(), expected):
+        return True
+    if x_hna_webhook_signature:
+        computed = hmac.new(expected.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        sig_clean = x_hna_webhook_signature.strip().removeprefix("sha256=")
+        if hmac.compare_digest(sig_clean, computed):
+            return True
+    return False
+
+
+async def _require_backend_sync_operator(
+    request: Request,
+    x_hna_webhook_secret: Optional[str] = Header(None),
+    x_hna_webhook_signature: Optional[str] = Header(None),
+) -> None:
+    """
+    Spreadsheet configuration and manual sync controls are managed exclusively by backend
+    configuration/ops triggers and must not be accessible to ordinary frontend users.
+    """
+    raw_body = await request.body()
+    if not _has_valid_operator_secret(raw_body, x_hna_webhook_secret, x_hna_webhook_signature):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Google Sheets configuration is managed strictly by the backend and cannot be modified by frontend users.",
+        )
+
+
 @router.get("/status")
 def get_sync_status(
+    request: Request,
+    x_hna_webhook_secret: Optional[str] = Header(None),
+    x_hna_webhook_signature: Optional[str] = Header(None),
     current: CurrentUserContext = Depends(
         require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
     ),
@@ -77,13 +115,21 @@ def get_sync_status(
 ):
     cfg = get_settings()
     client_status = get_google_sheets_client().get_configuration_status()
-    sources = db.execute(select(SheetSyncSource).order_by(SheetSyncSource.id)).scalars().all()
     rev = get_live_sync_revision(db)
+    is_ops = _has_valid_operator_secret(b"", x_hna_webhook_secret, x_hna_webhook_signature)
+    sources = (
+        db.execute(select(SheetSyncSource).order_by(SheetSyncSource.id)).scalars().all()
+        if is_ops
+        else []
+    )
     return {
         **client_status,
         **rev,
+        "managed_spreadsheet_configured": bool((cfg.HNA_GOOGLE_SPREADSHEET_ID or "").strip()),
+        "managed_worksheet": (cfg.HNA_GOOGLE_WORKSHEET or "").strip() or None,
+        "managed_header_row": int(cfg.HNA_GOOGLE_HEADER_ROW or 23),
         "reconcile_interval_seconds": cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS,
-        "poll_interval_seconds": cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS,
+        "poll_interval_seconds": max(15, cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS),
         "sources": [SheetSyncSourceOut.model_validate(s) for s in sources],
     }
 
@@ -100,13 +146,14 @@ def live_revision(
     return LiveSyncRevisionOut(
         **rev,
         sync_enabled=bool(cfg.GOOGLE_SHEETS_SYNC_ENABLED),
-        poll_interval_seconds=max(5, cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS),
+        poll_interval_seconds=max(15, cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS),
     )
 
 
 @router.post("/inspect")
 def inspect_live_spreadsheet(
     payload: SheetInspectRequest,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
 ):
     return inspect_spreadsheet(
@@ -119,6 +166,7 @@ def inspect_live_spreadsheet(
 
 @router.get("/sources", response_model=List[SheetSyncSourceOut])
 def list_sync_sources(
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(
         require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
     ),
@@ -131,6 +179,7 @@ def list_sync_sources(
 @router.post("/sources", response_model=SheetSyncSourceOut, status_code=201)
 def register_sync_source(
     payload: SheetSyncSourceCreate,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
     db: Session = Depends(get_db),
 ):
@@ -156,6 +205,7 @@ def register_sync_source(
 def update_sync_source(
     source_id: int,
     payload: SheetSyncSourceUpdate,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
     db: Session = Depends(get_db),
 ):
@@ -194,6 +244,7 @@ def update_sync_source(
 @router.post("/sources/{source_id}/initial-preview", response_model=SheetSyncRunOut)
 def run_initial_preview(
     source_id: int,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
     db: Session = Depends(get_db),
 ):
@@ -204,6 +255,7 @@ def run_initial_preview(
 @router.post("/sources/{source_id}/initial-approve", response_model=SheetSyncRunOut)
 def approve_initial_sync(
     source_id: int,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
     db: Session = Depends(get_db),
 ):
@@ -214,6 +266,7 @@ def approve_initial_sync(
 @router.post("/sources/{source_id}/reconcile", response_model=SheetSyncRunOut)
 def manual_reconcile_source(
     source_id: int,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
     db: Session = Depends(get_db),
 ):
@@ -224,6 +277,7 @@ def manual_reconcile_source(
 @router.post("/sources/{source_id}/retry-failed", response_model=SheetSyncRunOut)
 def retry_source_failures(
     source_id: int,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN)),
     db: Session = Depends(get_db),
 ):
@@ -234,6 +288,7 @@ def retry_source_failures(
 @router.get("/sources/{source_id}/runs", response_model=List[SheetSyncRunOut])
 def list_source_runs(
     source_id: int,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(
         require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER)
     ),
@@ -255,6 +310,7 @@ def list_source_runs(
 @router.get("/runs/{run_id}", response_model=SheetSyncRunOut)
 def get_sync_run(
     run_id: int,
+    _ops: None = Depends(_require_backend_sync_operator),
     current: CurrentUserContext = Depends(
         require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER)
     ),
@@ -310,8 +366,12 @@ async def scheduled_reconcile_webhook(
             run = reconcile_source(db, source_id=src.id, trigger_source="scheduler")
             results.append({"source_id": src.id, "run_id": run.id, "status": run.status})
         except Exception as exc:
-            src.last_sync_status = "error"
-            src.last_error_message = str(exc)
-            db.commit()
-            results.append({"source_id": src.id, "status": "error", "error": str(exc)})
+            db.rollback()
+            err_msg = (getattr(exc, "detail", None) or str(exc) or exc.__class__.__name__)[:2000]
+            refetched = db.get(SheetSyncSource, src.id)
+            if refetched is not None:
+                refetched.last_sync_status = "error"
+                refetched.last_error_message = err_msg
+                db.commit()
+            results.append({"source_id": src.id, "status": "error", "error": err_msg})
     return {"reconciled_sources": len(results), "results": results}

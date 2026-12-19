@@ -11,7 +11,6 @@ import { AttendancePage } from "./pages/AttendancePage";
 import { PurchasesPage } from "./pages/PurchasesPage";
 import { ReportsPage } from "./pages/ReportsPage";
 import { ExcelImportsPage } from "./pages/ExcelImportsPage";
-import { GoogleSheetsSyncPage } from "./pages/GoogleSheetsSyncPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -48,7 +47,6 @@ export const App: React.FC = () => {
         <Route path="reports" element={<ReportsPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="imports" element={<ExcelImportsPage />} />
-        <Route path="sheets-sync" element={<GoogleSheetsSyncPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

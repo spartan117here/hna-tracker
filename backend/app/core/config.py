@@ -174,13 +174,16 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
 
-    # Real-Time Google Sheets Synchronization (optional until spreadsheet & service account are configured)
+    # Real-Time Google Sheets Synchronization (managed strictly via backend configuration)
     GOOGLE_SHEETS_SYNC_ENABLED: bool = False
     GOOGLE_SERVICE_ACCOUNT_JSON: str = ""
     GOOGLE_SERVICE_ACCOUNT_FILE: str = ""
     GOOGLE_SHEETS_WEBHOOK_SECRET: str = ""
+    HNA_GOOGLE_SPREADSHEET_ID: str = ""
+    HNA_GOOGLE_WORKSHEET: str = "Guest Tracker"
+    HNA_GOOGLE_HEADER_ROW: int = 23
     GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS: int = 300
-    GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS: int = 15
+    GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS: int = 30
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -1,25 +1,29 @@
 /**
  * Pothys Swarna Mahal HNA Tracker — Google Apps Script Real-Time Sync Bridge
  *
+ * Target Spreadsheet ID : 1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM
+ * Target Worksheet      : Guest Tracker
+ * Header Row / Data Row : 23 / 24+
+ *
  * SETUP:
  * 1. Open Extensions -> Apps Script inside your Google Spreadsheet.
- * 2. Paste this file into Code.gs and save.
- * 3. Run Project Settings -> Script Properties and set:
- *    - HNA_BACKEND_BASE_URL = https://<your-render-backend>.onrender.com/api/v1
- *    - HNA_WEBHOOK_SECRET   = <matches GOOGLE_SHEETS_WEBHOOK_SECRET on Render>
- *    - HNA_HEADER_ROWS_JSON = {"Guest Tracker": 23}   (optional map of sheetName -> 1-based header row; defaults to 1)
- * 4. Run HNA_SETUP_TRIGGERS() once (or use custom menu HNA Tracker Sync -> Install Triggers)
- *    to attach:
- *    - Installable onEdit trigger (batched edits & multi-row bulk pastes)
- *    - Installable onChange trigger (structural row inserts / deletions / pastes)
- *    - Time-driven 5-minute safety reconciliation trigger
+ * 2. Paste this entire file into Code.gs and save.
+ * 3. Open Project Settings -> Script Properties and configure:
+ *    - HNA_BACKEND_BASE_URL = https://hna-tracker.onrender.com/api/v1
+ *    - HNA_WEBHOOK_SECRET   = <exact GOOGLE_SHEETS_WEBHOOK_SECRET configured on Render>
+ *    - HNA_HEADER_ROWS_JSON = {"Guest Tracker": 23}
+ * 4. Select HNA_SETUP_TRIGGERS from the toolbar and click Run once (grant permissions).
  *
- * LOOP & FLOOD SAFETY:
- * - Never fires one HTTP request per individual cell when pasting ranges: reads entire affected row range in one call.
- * - Ignores edits at or above headerRow.
- * - Sends deterministic delivery_id + HMAC-SHA256 signature for backend deduplication and authentication.
- * - Backend never writes back into tracked spreadsheet cells, preventing infinite sync loops.
+ * INSTALLED TRIGGERS (idempotent — safe to re-run HNA_SETUP_TRIGGERS):
+ * - onInstallableEdit      : Batched row edits, multi-row pastes, and cleared-row detection on Guest Tracker
+ * - onInstallableChange    : Structural row inserts, deletions, and sheet changes targeted at Guest Tracker
+ * - HNA_SCHEDULED_RECONCILE: 5-minute scheduled reconciliation & Render wake-up safety net
  */
+
+const DEFAULT_BACKEND_BASE_URL = "https://hna-tracker.onrender.com/api/v1";
+const DEFAULT_HEADER_ROWS_JSON = '{"Guest Tracker": 23}';
+const TARGET_SPREADSHEET_ID = "1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM";
+const TARGET_WORKSHEET_NAME = "Guest Tracker";
 
 function onOpen() {
   SpreadsheetApp.getUi()
@@ -32,7 +36,12 @@ function onOpen() {
 function HNA_SETUP_TRIGGERS() {
   const ss = SpreadsheetApp.getActive();
   const triggers = ScriptApp.getProjectTriggers();
-  const managed = new Set(["onInstallableEdit", "onInstallableChange", "HNA_SCHEDULED_RECONCILE"]);
+  const managed = new Set([
+    "onInstallableEdit",
+    "onInstallableChange",
+    "HNA_SCHEDULED_RECONCILE",
+  ]);
+
   for (const t of triggers) {
     if (managed.has(t.getHandlerFunction())) {
       ScriptApp.deleteTrigger(t);
@@ -46,17 +55,27 @@ function HNA_SETUP_TRIGGERS() {
 
 function _getConfig() {
   const props = PropertiesService.getScriptProperties();
-  const baseUrl = (props.getProperty("HNA_BACKEND_BASE_URL") || "").replace(/\/+$/, "");
-  const secret = props.getProperty("HNA_WEBHOOK_SECRET") || "";
-  let headerRows = {};
+  const rawBaseUrl = props.getProperty("HNA_BACKEND_BASE_URL") || DEFAULT_BACKEND_BASE_URL;
+  const baseUrl = rawBaseUrl.trim().replace(/\/+$/, "");
+  const secret = (props.getProperty("HNA_WEBHOOK_SECRET") || "").trim();
+
+  let headerRows = { "Guest Tracker": 23 };
   try {
-    headerRows = JSON.parse(props.getProperty("HNA_HEADER_ROWS_JSON") || "{}");
+    const rawMap = props.getProperty("HNA_HEADER_ROWS_JSON") || DEFAULT_HEADER_ROWS_JSON;
+    const parsed = JSON.parse(rawMap);
+    if (parsed && typeof parsed === "object") {
+      headerRows = parsed;
+    }
   } catch (_err) {
-    headerRows = {};
+    headerRows = { "Guest Tracker": 23 };
   }
-  if (!baseUrl || !secret) {
-    throw new Error("Configure HNA_BACKEND_BASE_URL and HNA_WEBHOOK_SECRET in Script Properties.");
+
+  if (!secret) {
+    throw new Error(
+      "Missing Script Property HNA_WEBHOOK_SECRET. Add it in Project Settings -> Script Properties."
+    );
   }
+
   return { baseUrl, secret, headerRows };
 }
 
@@ -72,34 +91,41 @@ function _colLetter(colIndex) {
 }
 
 function _resolveHeaderRow(sheet, sheetName, headerRowsMap) {
-  if (headerRowsMap && typeof headerRowsMap[sheetName] === "number") {
+  if (headerRowsMap && typeof headerRowsMap[sheetName] === "number" && headerRowsMap[sheetName] >= 1) {
     return headerRowsMap[sheetName];
   }
-  // Auto-check row 23 for documented PSM HNI Invite Tracker template, otherwise row 1
   if (sheet.getLastRow() >= 23) {
-    const r23 = sheet.getRange(23, 1, 1, Math.min(sheet.getLastColumn(), 15)).getValues()[0];
+    const maxCols = Math.min(sheet.getLastColumn() || 15, 15);
+    const r23 = sheet.getRange(23, 1, 1, maxCols).getValues()[0];
     const joined = r23.map((v) => String(v || "").toLowerCase()).join("|");
     if (joined.includes("cust id") || joined.includes("customers name")) {
       return 23;
     }
   }
-  return 1;
+  return sheetName === TARGET_WORKSHEET_NAME ? 23 : 1;
 }
 
 function _hmacHex(secret, body) {
-  const sigBytes = Utilities.computeHmacSha256Signature(body, secret);
+  const sigBytes = Utilities.computeHmacSha256Signature(body, secret, Utilities.Charset.UTF_8);
   return sigBytes.map((b) => ("0" + (b & 0xff).toString(16)).slice(-2)).join("");
 }
 
 function _hashString(text) {
-  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text);
-  return digest.map((b) => ("0" + (b & 0xff).toString(16)).slice(-2)).join("").slice(0, 48);
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8);
+  return digest
+    .map((b) => ("0" + (b & 0xff).toString(16)).slice(-2))
+    .join("")
+    .slice(0, 48);
+}
+
+function _buildDeliveryId(tag) {
+  return _hashString(tag + "|" + Date.now() + "|" + Utilities.getUuid());
 }
 
 function _postToBackend(url, secret, payload) {
   const body = JSON.stringify(payload);
   const signature = "sha256=" + _hmacHex(secret, body);
-  const resp = UrlFetchApp.fetch(url, {
+  const options = {
     method: "post",
     contentType: "application/json",
     muteHttpExceptions: true,
@@ -108,25 +134,46 @@ function _postToBackend(url, secret, payload) {
       "X-HNA-Webhook-Secret": secret,
       "X-HNA-Webhook-Signature": signature,
     },
-  });
-  const code = resp.getResponseCode();
-  if (code < 200 || code >= 300) {
-    console.error("HNA sync webhook error HTTP " + code + ": " + resp.getContentText());
+  };
+
+  let resp = null;
+  let code = 0;
+  try {
+    resp = UrlFetchApp.fetch(url, options);
+    code = resp.getResponseCode();
+  } catch (err) {
+    console.warn("HNA sync initial request error (" + err + "); retrying once after wake-up delay.");
+    code = 503;
   }
-  return { code, body: resp.getContentText() };
+
+  // Retry once after cold-start / transient error (e.g. Render free-tier wake-up)
+  if (code === 429 || code === 502 || code === 503 || code === 504) {
+    Utilities.sleep(8000);
+    resp = UrlFetchApp.fetch(url, options);
+    code = resp.getResponseCode();
+  }
+
+  const respText = resp ? resp.getContentText() : "";
+  if (code < 200 || code >= 300) {
+    console.error("HNA sync webhook error HTTP " + code + ": " + respText);
+  }
+  return { code: code, body: respText };
 }
 
 function onInstallableEdit(e) {
   if (!e || !e.range) return;
+
+  const range = e.range;
+  const sheet = range.getSheet();
+  const sheetName = sheet.getName();
+  if (sheetName !== TARGET_WORKSHEET_NAME) return;
+
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(15000)) return;
 
   try {
     const cfg = _getConfig();
-    const range = e.range;
-    const sheet = range.getSheet();
-    const sheetName = sheet.getName();
-    const ssId = sheet.getParent().getId();
+    const ssId = sheet.getParent().getId() || TARGET_SPREADSHEET_ID;
 
     const headerRow = _resolveHeaderRow(sheet, sheetName, cfg.headerRows);
     const dataStartRow = headerRow + 1;
@@ -140,12 +187,16 @@ function onInstallableEdit(e) {
     const headers = sheet.getRange(headerRow, 1, 1, lastCol).getValues()[0];
     const rowCount = rowEnd - rowStart + 1;
     const grid = sheet.getRange(rowStart, 1, rowCount, lastCol).getValues();
+    const tz = Session.getScriptTimeZone();
 
     const editedRows = [];
+    let hasBlankRow = false;
+
     for (let i = 0; i < grid.length; i++) {
       const rowNum = rowStart + i;
       const values = {};
       let hasNonEmpty = false;
+
       for (let c = 0; c < headers.length; c++) {
         const hdr = String(headers[c] || "").trim();
         if (!hdr) continue;
@@ -153,39 +204,59 @@ function onInstallableEdit(e) {
         if (cellVal !== "" && cellVal !== null && cellVal !== undefined) {
           hasNonEmpty = true;
         }
-        values[_colLetter(c + 1) + "::" + hdr] = cellVal instanceof Date ? Utilities.formatDate(cellVal, Session.getScriptTimeZone(), "yyyy-MM-dd") : cellVal;
+        values[_colLetter(c + 1) + "::" + hdr] =
+          cellVal instanceof Date ? Utilities.formatDate(cellVal, tz, "yyyy-MM-dd") : cellVal;
       }
+
       if (hasNonEmpty) {
         editedRows.push({ row_number: rowNum, values: values });
+      } else {
+        hasBlankRow = true;
       }
     }
 
     const triggerType = rowCount > 1 ? "paste" : "edit";
     if (editedRows.length === 0) {
-      // Single-row or multi-row clear to blank -> trigger safe backend reconciliation without hard-deleting history
+      // Single-row or multi-row clear -> trigger safe backend reconciliation (soft-deactivates removed rows)
       _postToBackend(cfg.baseUrl + "/sheets-sync/webhook", cfg.secret, {
         spreadsheet_id: ssId,
-        worksheet_name: sheetName,
+        worksheet_name: TARGET_WORKSHEET_NAME,
         trigger_type: "remove_row",
-        delivery_id: _hashString(ssId + "|" + sheetName + "|rm|" + rowStart + "-" + rowEnd + "|" + Date.now()),
+        delivery_id: _buildDeliveryId(ssId + "|" + TARGET_WORKSHEET_NAME + "|rm|" + rowStart + "-" + rowEnd),
         edited_rows: [],
         reconcile_recommended: true,
       });
       return;
     }
 
-    // Chunk oversized pastes cleanly into batches of 200 rows
+    // Send edited/pasted rows in 200-row chunks without per-cell HTTP flooding
     const BATCH_SIZE = 200;
     for (let offset = 0; offset < editedRows.length; offset += BATCH_SIZE) {
       const chunk = editedRows.slice(offset, offset + BATCH_SIZE);
-      const deliveryId = _hashString(ssId + "|" + sheetName + "|" + JSON.stringify(chunk) + "|" + Math.floor(Date.now() / 1000));
+      const deliveryId = _buildDeliveryId(
+        ssId + "|" + TARGET_WORKSHEET_NAME + "|" + triggerType + "|" + offset + "|" + chunk.length
+      );
       _postToBackend(cfg.baseUrl + "/sheets-sync/webhook", cfg.secret, {
         spreadsheet_id: ssId,
-        worksheet_name: sheetName,
+        worksheet_name: TARGET_WORKSHEET_NAME,
         trigger_type: triggerType,
         delivery_id: deliveryId,
         edited_rows: chunk,
         reconcile_recommended: false,
+      });
+    }
+
+    // If a paste both updated some rows and cleared others in the same range, run missing-row diff immediately
+    if (hasBlankRow) {
+      _postToBackend(cfg.baseUrl + "/sheets-sync/webhook", cfg.secret, {
+        spreadsheet_id: ssId,
+        worksheet_name: TARGET_WORKSHEET_NAME,
+        trigger_type: "remove_row",
+        delivery_id: _buildDeliveryId(
+          ssId + "|" + TARGET_WORKSHEET_NAME + "|mixed-rm|" + rowStart + "-" + rowEnd
+        ),
+        edited_rows: [],
+        reconcile_recommended: true,
       });
     }
   } finally {
@@ -198,17 +269,25 @@ function onInstallableChange(e) {
   const changeType = String(e.changeType || "").toUpperCase();
   if (changeType === "REMOVE_ROW" || changeType === "OTHER" || changeType === "INSERT_ROW") {
     const ss = e.source || SpreadsheetApp.getActive();
-    const sheet = ss.getActiveSheet();
-    if (!sheet) return;
-    const cfg = _getConfig();
-    _postToBackend(cfg.baseUrl + "/sheets-sync/webhook", cfg.secret, {
-      spreadsheet_id: ss.getId(),
-      worksheet_name: sheet.getName(),
-      trigger_type: changeType === "REMOVE_ROW" ? "remove_row" : "change",
-      delivery_id: _hashString(ss.getId() + "|" + sheet.getName() + "|" + changeType + "|" + Math.floor(Date.now() / 2000)),
-      edited_rows: [],
-      reconcile_recommended: true,
-    });
+    const targetSheet = ss.getSheetByName(TARGET_WORKSHEET_NAME);
+    if (!targetSheet) return;
+
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(15000)) return;
+    try {
+      const cfg = _getConfig();
+      const ssId = ss.getId() || TARGET_SPREADSHEET_ID;
+      _postToBackend(cfg.baseUrl + "/sheets-sync/webhook", cfg.secret, {
+        spreadsheet_id: ssId,
+        worksheet_name: TARGET_WORKSHEET_NAME,
+        trigger_type: changeType === "REMOVE_ROW" ? "remove_row" : "change",
+        delivery_id: _buildDeliveryId(ssId + "|" + TARGET_WORKSHEET_NAME + "|" + changeType),
+        edited_rows: [],
+        reconcile_recommended: true,
+      });
+    } finally {
+      lock.releaseLock();
+    }
   }
 }
 

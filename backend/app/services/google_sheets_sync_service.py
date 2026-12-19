@@ -3,12 +3,14 @@ import json
 import re
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
 from app.models.customers import Customer, EventAttendance, Invitation
 from app.models.events import Event
@@ -31,9 +33,10 @@ from app.services.excel_import_service import (
     normalize_mobile,
     parse_decimal,
 )
-from app.services.google_sheets_client import SheetsClientProtocol, get_google_sheets_client
+from app.services.google_sheets_client import SheetsClientProtocol, extract_spreadsheet_id, get_google_sheets_client
 from app.services.purchase_attribution_service import create_purchase_record
 
+logger = logging.getLogger("hna.google_sheets_sync")
 SUPPORTED_ENTITY_TYPES = ("guest_tracker", "employees", "followups", "purchases", "custom")
 
 
@@ -248,18 +251,25 @@ def inspect_spreadsheet(
 ) -> Dict[str, Any]:
     """Read live spreadsheet structure, worksheets, headers, sample rows, and suggested mappings."""
     sheets_client = client or get_google_sheets_client()
-    meta = sheets_client.get_spreadsheet_metadata(spreadsheet_id)
+    sid = extract_spreadsheet_id(spreadsheet_id)
+    meta = sheets_client.get_spreadsheet_metadata(sid)
     worksheets = meta.get("worksheets", [])
     if not worksheets:
         raise BadRequestException("The Google Spreadsheet contains no worksheets.")
 
-    chosen_ws = worksheet_name or worksheets[0]["title"]
-    if not any(w["title"] == chosen_ws for w in worksheets):
-        raise BadRequestException(
-            f"Worksheet '{chosen_ws}' does not exist in spreadsheet. Available: {[w['title'] for w in worksheets]}"
-        )
+    if worksheet_name and worksheet_name.strip():
+        req_ws = worksheet_name.strip()
+        exact = next((w["title"] for w in worksheets if w["title"] == req_ws), None)
+        ci_match = exact or next((w["title"] for w in worksheets if w["title"].strip().lower() == req_ws.lower()), None)
+        if not ci_match:
+            raise BadRequestException(
+                f"Worksheet '{req_ws}' does not exist in spreadsheet. Available: {[w['title'] for w in worksheets]}"
+            )
+        chosen_ws = ci_match
+    else:
+        chosen_ws = worksheets[0]["title"]
 
-    values = sheets_client.get_sheet_values(spreadsheet_id, chosen_ws)
+    values = sheets_client.get_sheet_values(sid, chosen_ws)
     detected_header_row = _detect_sheet_header_row(values, explicit_header_row=header_row_index)
     columns = _extract_sheet_columns(values, detected_header_row)
     suggested_mapping = _suggest_column_mapping(entity_type, columns)
@@ -309,7 +319,7 @@ def create_sync_source(
     if event_id is not None and not db.get(Event, event_id):
         raise NotFoundException("Event", event_id)
 
-    sid = spreadsheet_id.strip()
+    sid = extract_spreadsheet_id(spreadsheet_id)
     ws = worksheet_name.strip()
     existing = db.execute(
         select(SheetSyncSource).where(
@@ -378,9 +388,15 @@ def _normalize_guest_tracker_row(
     category = _normalize_cell_str(_mapped_value(raw_row, mapping, "customer_category"))
     src_val = _normalize_source(_normalize_cell_str(_mapped_value(raw_row, mapping, "source")))
     inviter_raw = _normalize_cell_str(_mapped_value(raw_row, mapping, "inviter_name"))
-    gold_val, gold_err = parse_decimal(_mapped_value(raw_row, mapping, "gold_weight"), "Gold Weight")
-    diamond_val, diamond_err = parse_decimal(_mapped_value(raw_row, mapping, "diamond_cts"), "Diamond Cts")
-    silver_val, silver_err = parse_decimal(_mapped_value(raw_row, mapping, "silver_weight"), "Silver Weight")
+    gold_raw = _mapped_value(raw_row, mapping, "gold_weight")
+    diamond_raw = _mapped_value(raw_row, mapping, "diamond_cts")
+    silver_raw = _mapped_value(raw_row, mapping, "silver_weight")
+    gold_provided = _normalize_cell_str(gold_raw) is not None
+    diamond_provided = _normalize_cell_str(diamond_raw) is not None
+    silver_provided = _normalize_cell_str(silver_raw) is not None
+    gold_val, gold_err = parse_decimal(gold_raw, "Gold Weight")
+    diamond_val, diamond_err = parse_decimal(diamond_raw, "Diamond Cts")
+    silver_val, silver_err = parse_decimal(silver_raw, "Silver Weight")
     status_raw = _normalize_cell_str(_mapped_value(raw_row, mapping, "invitation_status"))
     feb6_raw = _normalize_cell_str(_mapped_value(raw_row, mapping, "feb6_attendance"))
     feb6_slot_raw = _normalize_cell_str(_mapped_value(raw_row, mapping, "feb6_slot"))
@@ -429,8 +445,11 @@ def _normalize_guest_tracker_row(
         "source": src_val,
         "original_inviter_name": inviter_raw,
         "gold_weight": str(gold_val),
+        "gold_weight_provided": gold_provided,
         "diamond_cts": str(diamond_val),
+        "diamond_cts_provided": diamond_provided,
         "silver_weight": str(silver_val),
+        "silver_weight_provided": silver_provided,
         "invitation_status": inv_status,
         "feb6_attendance": feb6_att,
         "feb6_slot": feb6_slot,
@@ -787,9 +806,13 @@ def _apply_guest_tracker_row(
             cust.mobile_number = normalized["mobile_number"]
         if normalized["customer_category"]:
             cust.customer_category = normalized["customer_category"]
-        cust.gold_weight = Decimal(normalized["gold_weight"])
-        cust.diamond_cts = Decimal(normalized["diamond_cts"])
-        cust.silver_weight = Decimal(normalized["silver_weight"])
+        # Prevent blank sheet cells from wiping valid existing weights unless a numeric value was entered
+        if normalized.get("gold_weight_provided", True):
+            cust.gold_weight = Decimal(normalized["gold_weight"])
+        if normalized.get("diamond_cts_provided", True):
+            cust.diamond_cts = Decimal(normalized["diamond_cts"])
+        if normalized.get("silver_weight_provided", True):
+            cust.silver_weight = Decimal(normalized["silver_weight"])
         cust.is_active = True
         cust.sheet_sync_status = "active"
         cust.last_synced_at = now_ts
@@ -855,7 +878,8 @@ def _apply_guest_tracker_row(
                 )
             else:
                 att_rec.attendance_status = att_status
-                att_rec.time_slot = slot_val
+                if slot_val is not None:
+                    att_rec.time_slot = slot_val
 
     return ("inserted" if is_new_cust else "updated"), cust.id, None
 
@@ -1213,6 +1237,23 @@ def _execute_rows_transaction(
                 )
                 continue
 
+            if bkey in present_keys:
+                conflict_skipped += 1
+                db.add(
+                    SheetSyncRowLog(
+                        sync_run_id=run.id,
+                        sync_source_id=source.id,
+                        sheet_row_number=row_num,
+                        business_key=bkey,
+                        action="conflict_skipped",
+                        severity="warning",
+                        error_code="DUPLICATE_IN_SHEET",
+                        message=f"Duplicate business key '{bkey}' in worksheet snapshot; preserved first occurrence.",
+                        raw_row_payload={"row_number": row_num, "values": raw_dict},
+                    )
+                )
+                continue
+
             present_keys.add(bkey)
             row_hash = _compute_row_hash({k: v for k, v in normalized.items() if k != "row_number"})
             st = existing_states.get(bkey)
@@ -1562,24 +1603,117 @@ def retry_failed_rows(
     return run
 
 
+def validate_managed_sheets_config(db: Session) -> Dict[str, Any]:
+    """
+    Validate backend-owned Google Sheets env vars (HNA_GOOGLE_SPREADSHEET_ID,
+    HNA_GOOGLE_WORKSHEET, HNA_GOOGLE_HEADER_ROW) against the persisted Supabase source
+    at startup without resetting mappings, creating duplicates, or altering approvals.
+    """
+    cfg = get_settings()
+    if not cfg.GOOGLE_SHEETS_SYNC_ENABLED:
+        return {"configured": False, "validated": True, "reason": "sync_disabled"}
+
+    raw_sid = (cfg.HNA_GOOGLE_SPREADSHEET_ID or "").strip()
+    env_ws = (cfg.HNA_GOOGLE_WORKSHEET or "").strip()
+    env_hdr = int(cfg.HNA_GOOGLE_HEADER_ROW or 23)
+
+    if not raw_sid:
+        logger.warning(
+            "HNA_GOOGLE_SPREADSHEET_ID is not set in environment; using existing persisted SheetSyncSource records."
+        )
+        return {"configured": False, "validated": True, "reason": "env_spreadsheet_id_unset"}
+
+    if not env_ws:
+        raise ValueError("HNA_GOOGLE_WORKSHEET must be non-empty when HNA_GOOGLE_SPREADSHEET_ID is set.")
+    if env_hdr < 1:
+        raise ValueError("HNA_GOOGLE_HEADER_ROW must be >= 1.")
+
+    env_sid = extract_spreadsheet_id(raw_sid)
+    src = db.execute(
+        select(SheetSyncSource).where(
+            SheetSyncSource.spreadsheet_id == env_sid,
+            SheetSyncSource.worksheet_name == env_ws,
+        )
+    ).scalar_one_or_none()
+
+    if src is None:
+        any_src = db.execute(select(SheetSyncSource).order_by(SheetSyncSource.id).limit(1)).scalar_one_or_none()
+        if any_src is not None:
+            raise ValueError(
+                f"Configured HNA_GOOGLE_SPREADSHEET_ID='{env_sid}' / HNA_GOOGLE_WORKSHEET='{env_ws}' "
+                f"does not match existing persisted source #{any_src.id} "
+                f"('{any_src.spreadsheet_id}' / '{any_src.worksheet_name}')."
+            )
+        logger.warning(
+            "Configured HNA_GOOGLE_SPREADSHEET_ID=%s worksheet='%s' has no SheetSyncSource row yet in database.",
+            env_sid,
+            env_ws,
+        )
+        return {
+            "configured": True,
+            "validated": False,
+            "spreadsheet_id": env_sid,
+            "worksheet_name": env_ws,
+            "header_row_index": env_hdr,
+            "source_id": None,
+        }
+
+    if src.header_row_index != env_hdr:
+        raise ValueError(
+            f"Configured HNA_GOOGLE_HEADER_ROW={env_hdr} does not match persisted source #{src.id} "
+            f"header_row_index={src.header_row_index}."
+        )
+
+    logger.info(
+        "Verified managed Google Sheets source #%s (%s / '%s', header_row=%s, enabled=%s, approved=%s, mappings=%s)",
+        src.id,
+        src.spreadsheet_id,
+        src.worksheet_name,
+        src.header_row_index,
+        src.sync_enabled,
+        src.initial_sync_approved,
+        len(src.column_mapping or {}),
+    )
+    return {
+        "configured": True,
+        "validated": True,
+        "spreadsheet_id": src.spreadsheet_id,
+        "worksheet_name": src.worksheet_name,
+        "header_row_index": src.header_row_index,
+        "source_id": src.id,
+        "sync_enabled": src.sync_enabled,
+        "initial_sync_approved": src.initial_sync_approved,
+    }
+
+
 def get_live_sync_revision(db: Session) -> Dict[str, Any]:
     """Lightweight monotonic revision indicator so frontend auto-refreshes when Google Sheets or backend data changes."""
     latest_run = db.execute(select(SheetSyncRun).order_by(SheetSyncRun.id.desc()).limit(1)).scalar_one_or_none()
     latest_audit = db.execute(select(AuditLog.id, AuditLog.created_at).order_by(AuditLog.id.desc()).limit(1)).first()
     active_sources = db.execute(
-        select(func.count(SheetSyncSource.id)).where(
+        select(SheetSyncSource).where(
             SheetSyncSource.sync_enabled.is_(True),
             SheetSyncSource.initial_sync_approved.is_(True),
         )
-    ).scalar_one()
+        .order_by(SheetSyncSource.id)
+    ).scalars().all()
     last_synced_at = db.execute(select(func.max(SheetSyncSource.last_synced_at))).scalar_one_or_none()
+    errored = next((s for s in active_sources if s.last_sync_status in {"error", "partial_error"} or s.last_error_message), None)
+    last_sync_status = (
+        errored.last_sync_status
+        if errored is not None
+        else ("synced" if any(s.last_sync_status == "synced" for s in active_sources) else (active_sources[0].last_sync_status if active_sources else None))
+    )
+    last_error_message = errored.last_error_message if errored is not None else None
     run_id = latest_run.id if latest_run else 0
     audit_id = int(latest_audit[0]) if latest_audit else 0
     revision = f"r{run_id}-a{audit_id}"
     return {
         "revision": revision,
-        "active_sources_count": int(active_sources or 0),
+        "active_sources_count": len(active_sources),
         "last_synced_at": last_synced_at,
         "last_run_status": latest_run.status if latest_run else None,
         "last_run_type": latest_run.run_type if latest_run else None,
+        "last_sync_status": last_sync_status,
+        "last_error_message": last_error_message,
     }

@@ -74,6 +74,7 @@ def list_invitations(
     match_status: Optional[str] = Query(None),
     source: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    include_inactive: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=200),
     current: CurrentUserContext = Depends(
@@ -95,6 +96,8 @@ def list_invitations(
             joinedload(Invitation.attendance_records),
         )
     )
+    if not include_inactive:
+        stmt = stmt.where(Invitation.is_active.is_(True), Customer.is_active.is_(True))
 
     if event_id is not None:
         stmt = stmt.where(Invitation.event_id == event_id)

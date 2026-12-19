@@ -178,12 +178,6 @@ export const ExcelImportsPage: React.FC = () => {
         actions={
           <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
             <Link
-              to="/sheets-sync"
-              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-gold-600 hover:bg-gold-700 text-white rounded-md"
-            >
-              <RefreshCw className="w-4 h-4" /> Live Google Sheets Sync
-            </Link>
-            <Link
               to="/settings"
               className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-md hover:bg-slate-50"
             >

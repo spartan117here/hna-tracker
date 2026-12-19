@@ -32,9 +32,11 @@ from app.services.google_sheets_sync_service import mark_entity_manually_protect
 router = APIRouter(prefix="/customers", tags=["Customers"])
 
 
-def _to_customer_out(cust: Customer) -> CustomerOut:
+def _to_customer_out(cust: Customer, include_inactive: bool = False) -> CustomerOut:
     inv_briefs = []
     for inv in cust.invitations:
+        if not include_inactive and not inv.is_active:
+            continue
         inv_briefs.append(
             InvitationBriefOut(
                 id=inv.id,
@@ -91,15 +93,21 @@ def _to_customer_out(cust: Customer) -> CustomerOut:
     )
 
 
-def _apply_scope_filter(stmt, current: CurrentUserContext):
+def _apply_scope_filter(stmt, current: CurrentUserContext, include_inactive: bool = False):
     if current.is_branch_scoped:
         if current.branch_id is None:
             raise ForbiddenException("Branch manager has no assigned branch")
-        return stmt.join(Customer.invitations).where(Invitation.inviting_branch_id == current.branch_id)
+        stmt = stmt.join(Customer.invitations).where(Invitation.inviting_branch_id == current.branch_id)
+        if not include_inactive:
+            stmt = stmt.where(Invitation.is_active.is_(True))
+        return stmt
     if current.is_salesperson_scoped:
         if current.employee_id is None:
             raise ForbiddenException("Salesperson has no linked employee profile")
-        return stmt.join(Customer.invitations).where(Invitation.inviting_employee_id == current.employee_id)
+        stmt = stmt.join(Customer.invitations).where(Invitation.inviting_employee_id == current.employee_id)
+        if not include_inactive:
+            stmt = stmt.where(Invitation.is_active.is_(True))
+        return stmt
     return stmt
 
 
@@ -110,6 +118,7 @@ def list_customers(
     source: Optional[str] = Query(None),
     inviting_employee_id: Optional[int] = Query(None),
     branch_id: Optional[int] = Query(None),
+    include_inactive: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=200),
     current: CurrentUserContext = Depends(
@@ -131,14 +140,19 @@ def list_customers(
         joinedload(Customer.invitations).joinedload(Invitation.followups).joinedload(Followup.employee),
     )
 
+    if not include_inactive:
+        stmt = stmt.where(Customer.is_active.is_(True))
+
     joined_inv = False
     if current.is_branch_scoped or current.is_salesperson_scoped:
-        stmt = _apply_scope_filter(stmt, current)
+        stmt = _apply_scope_filter(stmt, current, include_inactive=include_inactive)
         joined_inv = True
 
     if source or inviting_employee_id is not None or branch_id is not None:
         if not joined_inv:
             stmt = stmt.join(Customer.invitations)
+            if not include_inactive:
+                stmt = stmt.where(Invitation.is_active.is_(True))
         if source:
             stmt = stmt.where(Invitation.source == source)
         if inviting_employee_id is not None:
@@ -163,7 +177,7 @@ def list_customers(
     start = (page - 1) * page_size
     sliced = rows[start : start + page_size]
     return PaginatedResponse(
-        items=[_to_customer_out(c) for c in sliced],
+        items=[_to_customer_out(c, include_inactive=include_inactive) for c in sliced],
         total=total,
         page=page,
         page_size=page_size,
@@ -174,6 +188,7 @@ def list_customers(
 @router.get("/{customer_id}", response_model=CustomerOut)
 def get_customer(
     customer_id: int,
+    include_inactive: bool = Query(False),
     current: CurrentUserContext = Depends(
         require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
     ),
@@ -202,7 +217,7 @@ def get_customer(
         if not any(i.inviting_employee_id == current.employee_id for i in cust.invitations):
             raise ForbiddenException("Customer is not attributed to you")
 
-    return _to_customer_out(cust)
+    return _to_customer_out(cust, include_inactive=include_inactive)
 
 
 @router.post("", response_model=CustomerOut, status_code=201)
@@ -268,4 +283,4 @@ def update_customer(
     )
     mark_entity_manually_protected(db, "guest_tracker", cust.id)
     db.commit()
-    return get_customer(customer_id=customer_id, current=current, db=db)
+    return get_customer(customer_id=customer_id, include_inactive=True, current=current, db=db)

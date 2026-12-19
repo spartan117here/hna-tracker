@@ -838,7 +838,7 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     expect(await screen.findByText("Arjun Nair")).toBeInTheDocument();
   });
 
-  it("supports Google Sheets inspection, initial sync approval, and automatic live UI refresh on revision bump", async () => {
+  it("removes Google Sheets configuration routes/controls and displays LiveSyncWatcher status, errors, and automatic refresh", async () => {
     const mockUser = {
       id: 1,
       username: "HNA_TRACKER",
@@ -850,31 +850,10 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
       created_at: "2026-12-05T00:00:00Z",
     };
 
-    const sources: any[] = [];
-    let currentRev = "r1-a1";
-    let dashCustCount = 10;
-
-    const inspectResp = {
-      spreadsheet_id: "live-sheet-xyz",
-      spreadsheet_title: "PSM HNA Master Live",
-      worksheets: [{ sheet_id: 0, title: "Guest Tracker", row_count: 105, column_count: 14 }],
-      selected_worksheet: "Guest Tracker",
-      entity_type: "guest_tracker",
-      detected_header_row: 23,
-      suggested_data_start_row: 24,
-      total_non_empty_rows: 12,
-      columns: [
-        { column_letter: "B", column_index: 2, header: "Cust ID", key: "B::Cust ID" },
-        { column_letter: "C", column_index: 3, header: "Customers Name", key: "C::Customers Name" },
-        { column_letter: "F", column_index: 6, header: "Source", key: "F::Source" },
-      ],
-      suggested_mapping: {
-        external_customer_id: "B::Cust ID",
-        customer_name: "C::Customers Name",
-        source: "F::Source",
-      },
-      sample_rows: [{ row_number: 24, values: { "B::Cust ID": "GS-101", "C::Customers Name": "Radha", "F::Source": "Chromepet" } }],
-    };
+    let currentRev = "r2-a2";
+    let dashCustCount = 22;
+    let syncErrorMsg: string | null = null;
+    let lastSyncStatus = "synced";
 
     vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
       if (url === "/auth/me") return { data: mockUser } as any;
@@ -882,34 +861,19 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
         return {
           data: {
             revision: currentRev,
-            active_sources_count: sources.filter((s) => s.initial_sync_approved).length,
-            last_synced_at: "2026-12-17T13:00:00Z",
-            last_run_status: "completed",
+            active_sources_count: 1,
+            last_synced_at: "2026-12-19T08:01:42Z",
+            last_run_status: lastSyncStatus === "error" ? "error" : "completed",
+            last_sync_status: lastSyncStatus,
+            last_error_message: syncErrorMsg,
             sync_enabled: true,
-            poll_interval_seconds: 15,
-          },
-        } as any;
-      }
-      if (url === "/sheets-sync/status") {
-        return {
-          data: {
-            service_account_configured: true,
-            auth_source: "env_json",
-            service_account_hint: "...@project.iam.gserviceaccount.com",
-            webhook_secret_configured: true,
-            sync_enabled: true,
-            revision: currentRev,
-            active_sources_count: sources.filter((s) => s.initial_sync_approved).length,
-            reconcile_interval_seconds: 300,
-            poll_interval_seconds: 15,
-            sources,
+            poll_interval_seconds: 30,
           },
         } as any;
       }
       if (url.startsWith("/events")) {
         return { data: [{ id: 1, event_code: "HNA-2027", event_name: "HNA Event", status: "active", total_target: 1000, source_targets: [], is_year_confirmed: false, created_at: "" }] } as any;
       }
-      if (url.includes("/runs")) return { data: [] } as any;
       if (url.startsWith("/reports/dashboard")) {
         return {
           data: {
@@ -948,107 +912,28 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
       return { data: [] } as any;
     });
 
-    vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
-      if (url === "/sheets-sync/inspect") return { data: inspectResp } as any;
-      if (url === "/sheets-sync/sources") {
-        const src = {
-          id: 77,
-          name: "PSM HNA Master Live — Guest Tracker",
-          event_id: 1,
-          spreadsheet_id: "live-sheet-xyz",
-          worksheet_name: "Guest Tracker",
-          entity_type: "guest_tracker",
-          header_row_index: 23,
-          data_start_row: 24,
-          column_mapping: inspectResp.suggested_mapping,
-          sync_enabled: true,
-          initial_sync_approved: false,
-          conflict_policy: "preserve_manual",
-          deletion_policy: "soft_deactivate",
-          last_sync_status: "pending_initial_sync",
-          webhook_event_count: 0,
-          created_at: "",
-          updated_at: "",
-        };
-        sources.splice(0, sources.length, src);
-        return { data: src } as any;
-      }
-      if (url === "/sheets-sync/sources/77/initial-preview") {
-        return {
-          data: {
-            id: 201,
-            sync_source_id: 77,
-            run_type: "initial_preview",
-            trigger_source: "admin_ui",
-            status: "previewed",
-            rows_scanned: 12,
-            rows_inserted: 12,
-            rows_updated: 0,
-            rows_unchanged: 0,
-            rows_soft_deactivated: 0,
-            rows_skipped_conflict: 0,
-            rows_failed: 0,
-            summary_payload: {},
-            started_at: "",
-          },
-        } as any;
-      }
-      if (url === "/sheets-sync/sources/77/initial-approve") {
-        sources[0].initial_sync_approved = true;
-        sources[0].last_sync_status = "synced";
-        currentRev = "r2-a2";
-        dashCustCount = 22;
-        return {
-          data: {
-            id: 202,
-            sync_source_id: 77,
-            run_type: "initial_sync",
-            trigger_source: "admin_ui",
-            status: "completed",
-            rows_scanned: 12,
-            rows_inserted: 12,
-            rows_updated: 0,
-            rows_unchanged: 0,
-            rows_soft_deactivated: 0,
-            rows_skipped_conflict: 0,
-            rows_failed: 0,
-            summary_payload: {},
-            started_at: "",
-          },
-        } as any;
-      }
-      return { data: {} } as any;
-    });
-
     localStorage.setItem("hna_access_token", "mock-jwt-token");
     localStorage.setItem("hna_user", JSON.stringify(mockUser));
 
+    // Visiting removed /sheets-sync route redirects cleanly to Dashboard without exposing configuration UI
     const view = renderApp("/sheets-sync");
-    expect(await screen.findByText("Google Sheets Real-Time Sync")).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/Paste ID from docs\.google\.com/i), {
-      target: { value: "live-sheet-xyz" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Inspect Live Spreadsheet/i }));
-    expect(await screen.findByText(/Column Mapping \(3 sheet columns detected\)/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /Save Google Sheet Connection/i }));
-    expect(await screen.findByText(/Saved sync source "PSM HNA Master Live — Guest Tracker"/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /1\. Initial Preview/i }));
-    expect(await screen.findByText(/Initial Sync Preview Summary/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /Approve & Execute Initial Full Sync/i }));
-    expect(await screen.findByText(/Initial synchronization completed: 12 added/i)).toBeInTheDocument();
-
-    // Render Dashboard -> initial synchronized count is 22, then simulate live Google Sheets webhook revision bump -> 37
-    view.unmount();
-    renderApp("/");
     expect((await screen.findAllByText("22")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/Inspect & Connect Google Spreadsheet/i)).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/Paste ID/i)).not.toBeInTheDocument();
+    expect((await screen.findAllByText(/Auto-Sync Active/i)).length).toBeGreaterThanOrEqual(1);
 
+    // Revision bump + manual refresh invalidates dashboard queries and reflects synced count 37
     currentRev = "r3-a9";
     dashCustCount = 37;
     fireEvent.click(screen.getAllByRole("button", { name: /Refresh synchronized data/i })[0]);
     expect((await screen.findAllByText("37")).length).toBeGreaterThanOrEqual(1);
+
+    // Error state surfaces clearly when backend synchronization fails
+    view.unmount();
+    lastSyncStatus = "error";
+    syncErrorMsg = "Google Sheets API temporarily unreachable";
+    renderApp("/");
+    expect(await screen.findByText(/Google Sheets API temporarily unreachable/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Sync Error/i)).toBeInTheDocument();
   });
 });

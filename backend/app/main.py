@@ -1,12 +1,16 @@
 from contextlib import asynccontextmanager
 import asyncio
+from datetime import datetime, timezone
 import logging
 import sys
+import threading
+from typing import Any, Callable, Dict, Optional
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, select, text
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -29,10 +33,12 @@ from app.modules import (
     sheets_sync,
     users,
 )
-from app.models.sync import SheetSyncSource
-from app.services.google_sheets_client import get_google_sheets_client
-from app.services.google_sheets_sync_service import reconcile_source
+from app.models.sync import SheetSyncRun, SheetSyncSource
+from app.services.google_sheets_client import SheetsClientProtocol, get_google_sheets_client
+from app.services.google_sheets_sync_service import reconcile_source, validate_managed_sheets_config
 from app.services.seed_service import seed_initial_data
+
+_SCHEDULER_ADVISORY_LOCK_ID = 78420193
 #dir &.br git patch(resolve {import "channel -101"})
 logger = logging.getLogger("hna.startup")
 if not logger.handlers:
@@ -40,6 +46,182 @@ if not logger.handlers:
     _handler.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
     logger.addHandler(_handler)
     logger.setLevel(logging.INFO)
+
+
+class _PostgresSchedulerLeaderLock:
+    """Ensure only one worker process executes scheduled Google Sheets reconciliation at a time."""
+
+    def __init__(self, engine: Engine, lock_id: int = _SCHEDULER_ADVISORY_LOCK_ID) -> None:
+        self._engine = engine
+        self._lock_id = lock_id
+        self._conn: Optional[Connection] = None
+        self._local_lock = threading.Lock()
+        self._holds_local = False
+
+    def acquire_or_verify(self) -> bool:
+        if self._engine.dialect.name != "postgresql":
+            if self._holds_local:
+                return True
+            if self._local_lock.acquire(blocking=False):
+                self._holds_local = True
+                return True
+            return False
+
+        if self._conn is not None:
+            try:
+                self._conn.execute(text("SELECT 1"))
+                self._conn.commit()
+                return True
+            except Exception:
+                self._close_conn_quietly()
+
+        conn: Optional[Connection] = None
+        try:
+            conn = self._engine.connect()
+            acquired = bool(
+                conn.execute(
+                    text("SELECT pg_try_advisory_lock(:lock_id)"),
+                    {"lock_id": self._lock_id},
+                ).scalar()
+            )
+            if acquired:
+                conn.commit()
+                self._conn = conn
+                return True
+            conn.rollback()
+            conn.close()
+            return False
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            logger.warning("Could not acquire scheduler advisory lock: %s", exc)
+            return False
+
+    def _close_conn_quietly(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def release(self) -> None:
+        if self._holds_local:
+            self._holds_local = False
+            try:
+                self._local_lock.release()
+            except RuntimeError:
+                pass
+        if self._conn is not None:
+            try:
+                self._conn.execute(
+                    text("SELECT pg_advisory_unlock(:lock_id)"),
+                    {"lock_id": self._lock_id},
+                )
+                self._conn.commit()
+            except Exception:
+                pass
+            finally:
+                self._close_conn_quietly()
+
+
+def _record_scheduler_failure(
+    session_factory: Callable[[], Session],
+    *,
+    source_id: int,
+    error_message: str,
+) -> None:
+    """Persist source-level error diagnostics in an isolated session after rolling back a failed cycle."""
+    with session_factory() as err_db:
+        try:
+            src = err_db.get(SheetSyncSource, source_id)
+            if src is None:
+                return
+            now_ts = datetime.now(timezone.utc)
+            truncated = error_message[:2000]
+            src.last_sync_status = "error"
+            src.last_error_message = truncated
+            err_db.add(
+                SheetSyncRun(
+                    sync_source_id=src.id,
+                    event_id=src.event_id,
+                    run_type="reconciliation",
+                    trigger_source="scheduler",
+                    status="error",
+                    error_message=truncated,
+                    started_at=now_ts,
+                    completed_at=now_ts,
+                )
+            )
+            err_db.commit()
+        except Exception as record_exc:
+            try:
+                err_db.rollback()
+            except Exception:
+                pass
+            logger.warning("Could not persist scheduler failure for source %s: %s", source_id, record_exc)
+
+
+def _run_reconcile_cycle(
+    session_factory: Optional[Callable[[], Session]] = None,
+    *,
+    sheets_client: Optional[SheetsClientProtocol] = None,
+    leader_lock: Optional[_PostgresSchedulerLeaderLock] = None,
+) -> Dict[str, Any]:
+    """Run one background reconciliation sweep with per-source transaction & failure isolation."""
+    if leader_lock is not None and not leader_lock.acquire_or_verify():
+        return {"leader": False, "sources_checked": 0, "succeeded": [], "failed": {}}
+
+    sf = session_factory or get_session_factory()
+    try:
+        with sf() as list_db:
+            source_ids = list(
+                list_db.execute(
+                    select(SheetSyncSource.id)
+                    .where(
+                        SheetSyncSource.sync_enabled.is_(True),
+                        SheetSyncSource.initial_sync_approved.is_(True),
+                    )
+                    .order_by(SheetSyncSource.id)
+                )
+                .scalars()
+                .all()
+            )
+    except Exception as exc:
+        logger.warning("Scheduled reconciliation could not query active sources: %s", exc)
+        return {"leader": True, "sources_checked": 0, "succeeded": [], "failed": {"discovery": str(exc)}}
+
+    succeeded: list[int] = []
+    failed: Dict[int, str] = {}
+    for sid in source_ids:
+        with sf() as src_db:
+            try:
+                reconcile_source(
+                    src_db,
+                    source_id=sid,
+                    trigger_source="scheduler",
+                    client=sheets_client,
+                )
+                succeeded.append(sid)
+            except Exception as exc:
+                try:
+                    src_db.rollback()
+                except Exception:
+                    pass
+                err_msg = (getattr(exc, "detail", None) or str(exc) or exc.__class__.__name__)[:2000]
+                logger.warning("Scheduled reconciliation failed for source %s: %s", sid, err_msg)
+                _record_scheduler_failure(sf, source_id=sid, error_message=err_msg)
+                failed[sid] = err_msg
+
+    return {
+        "leader": True,
+        "sources_checked": len(source_ids),
+        "succeeded": succeeded,
+        "failed": failed,
+    }
 
 
 def create_app(run_startup_seed: bool = True) -> FastAPI:
@@ -75,33 +257,23 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
             session_factory = get_session_factory()
             with session_factory() as db:
                 seed_initial_data(db)
+                validate_managed_sheets_config(db)
 
         reconcile_task: asyncio.Task | None = None
+        leader_lock: _PostgresSchedulerLeaderLock | None = None
         if (
             run_startup_seed
             and cfg.GOOGLE_SHEETS_SYNC_ENABLED
             and cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS > 0
             and get_google_sheets_client().is_configured()
         ):
-            def _run_reconcile_cycle() -> None:
-                with get_session_factory()() as cycle_db:
-                    sources = cycle_db.execute(
-                        select(SheetSyncSource).where(
-                            SheetSyncSource.sync_enabled.is_(True),
-                            SheetSyncSource.initial_sync_approved.is_(True),
-                        )
-                    ).scalars().all()
-                    for src in sources:
-                        try:
-                            reconcile_source(cycle_db, source_id=src.id, trigger_source="scheduler")
-                        except Exception as exc:
-                            logger.warning("Scheduled reconciliation skipped for source %s: %s", src.id, exc)
+            leader_lock = _PostgresSchedulerLeaderLock(get_engine())
 
             async def _reconcile_loop() -> None:
                 interval = max(30, cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS)
                 while True:
                     await asyncio.sleep(interval)
-                    await asyncio.to_thread(_run_reconcile_cycle)
+                    await asyncio.to_thread(_run_reconcile_cycle, leader_lock=leader_lock)
 
             reconcile_task = asyncio.create_task(_reconcile_loop())
         try:
@@ -113,6 +285,8 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
                     await reconcile_task
                 except asyncio.CancelledError:
                     pass
+            if leader_lock is not None:
+                leader_lock.release()
 
     app = FastAPI(
         title=cfg.APP_NAME,

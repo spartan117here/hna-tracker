@@ -24,12 +24,11 @@ export function invalidateHnaOperationalQueries(qc: QueryClient): void {
     ["attendance"],
     ["followups"],
     ["purchases"],
+    ["customer-purchases"],
     ["purchases-reconciliation"],
     ["incentives"],
     ["incentive-policies"],
-    ["sheets-sync-status"],
-    ["sheets-sync-sources"],
-    ["sheets-sync-runs"],
+    ["import-batches"],
   ];
   for (const key of keys) {
     qc.invalidateQueries({ queryKey: key });
