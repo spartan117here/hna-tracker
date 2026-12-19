@@ -3,18 +3,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Building2,
   CalendarDays,
-  Download,
   Eye,
-  FileSpreadsheet,
   KeyRound,
   LogOut,
   Pencil,
   Plus,
   Search,
-  Upload,
   Users,
 } from "lucide-react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
 import { fetchPagedSearch } from "../utils/paginatedFetch";
 import { useAuth } from "../context/AuthContext";
@@ -135,7 +132,7 @@ export const SettingsPage: React.FC = () => {
   const invalidateEmployeeQueries = () => {
     qc.invalidateQueries({ queryKey: ["employees-settings"] });
     qc.invalidateQueries({ queryKey: ["employees-all"] });
-    qc.invalidateQueries({ queryKey: ["invitations"] });
+    qc.invalidateQueries({ queryKey: ["customers"] });
     qc.invalidateQueries({ queryKey: ["dashboard"] });
   };
 
@@ -263,18 +260,6 @@ export const SettingsPage: React.FC = () => {
     onError: (err) => setPwFeedback({ type: "error", text: extractErrorMessage(err) }),
   });
 
-  const downloadFile = async (urlPath: string, filename: string) => {
-    const resp = await apiClient.get(urlPath, { responseType: "blob" });
-    const url = window.URL.createObjectURL(new Blob([resp.data]));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.URL.revokeObjectURL(url);
-  };
-
   const handleLogout = async () => {
     await logout();
     navigate("/login");
@@ -286,7 +271,7 @@ export const SettingsPage: React.FC = () => {
     <div>
       <PageHeader
         title="Settings"
-        subtitle="Manage event schedule, participating branches, Excel files, and your account"
+        subtitle="Manage event schedule, participating branches, staff directory, and account security"
       />
 
       <div className="space-y-5 max-w-3xl">
@@ -655,39 +640,6 @@ export const SettingsPage: React.FC = () => {
               )}
             </div>
           )}
-        </Card>
-
-        {/* 4. Excel Import / Export */}
-        <Card
-          title="Excel Import / Export"
-          subtitle="Upload or download HNA customer Excel workbooks"
-          actions={<FileSpreadsheet className="w-4 h-4 text-gold-600" />}
-        >
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <Link
-              to="/imports"
-              className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md"
-            >
-              <Upload className="w-4 h-4 text-gold-400" />
-              Import Excel Sheet
-            </Link>
-            <button
-              type="button"
-              onClick={() => downloadFile("/imports/template/download?include_demo_rows=false", "PSM_HNI_Tracker_Template.xlsx")}
-              className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-navy-900"
-            >
-              <Download className="w-4 h-4" />
-              Blank Template
-            </button>
-            <button
-              type="button"
-              onClick={() => downloadFile("/reports/invitations?export=xlsx", "HNA_Invitations_Export.xlsx")}
-              className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium border border-gold-400 text-gold-700 rounded-md bg-white hover:bg-gold-50"
-            >
-              <FileSpreadsheet className="w-4 h-4" />
-              Export Invitations
-            </button>
-          </div>
         </Card>
 
         {/* 4. Account / Change Password */}

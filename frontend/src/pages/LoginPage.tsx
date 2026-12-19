@@ -55,10 +55,10 @@ export const LoginPage: React.FC = () => {
 
         <div className="hidden lg:block mt-16">
           <h1 className="text-3xl font-semibold tracking-tight leading-snug">
-            HNA Event Invitation &amp; Sales Attribution Portal
+            HNA Event Invitation Tracker
           </h1>
           <p className="mt-4 text-sm text-slate-300 leading-relaxed max-w-md">
-            Manage HNI invitations, follow-ups, two-day showcase attendance, Excel sync, and cross-branch purchase attribution from any mobile or desktop browser.
+            Track HNI invitations, two-day event schedules, and live Google Sheets updates for Pothys Swarna Mahal.
           </p>
         </div>
 

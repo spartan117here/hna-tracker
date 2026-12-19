@@ -1,34 +1,19 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 /**
- * Invalidate all interconnected operational & reporting caches so Dashboard KPIs,
- * tables, selectors, and downloadable reports refresh automatically after imports or mutations.
+ * Invalidate operational and reporting caches so Dashboard KPIs, customer lists,
+ * event settings, and employee lists stay in sync after edits or Google Sheets updates.
  */
 export function invalidateHnaOperationalQueries(qc: QueryClient): void {
   const keys = [
     ["dashboard"],
+    ["dashboard-invitations"],
     ["report"],
     ["events"],
     ["branches-settings"],
-    ["branches-active"],
-    ["branches-participating"],
     ["employees-settings"],
     ["employees-all"],
     ["customers"],
-    ["customers-for-inv"],
-    ["customers-for-purchases"],
-    ["customers-for-recon"],
-    ["invitations"],
-    ["invitations-for-followup"],
-    ["invitations-for-attendance"],
-    ["attendance"],
-    ["followups"],
-    ["purchases"],
-    ["customer-purchases"],
-    ["purchases-reconciliation"],
-    ["incentives"],
-    ["incentive-policies"],
-    ["import-batches"],
   ];
   for (const key of keys) {
     qc.invalidateQueries({ queryKey: key });

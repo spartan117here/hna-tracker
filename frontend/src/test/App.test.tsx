@@ -21,7 +21,18 @@ function renderApp(initialPath = "/login") {
   );
 }
 
-describe("HNA Tracker Mobile-First & Single Login Suite", () => {
+const mockUser = {
+  id: 1,
+  username: "HNA_TRACKER",
+  email: "hna-tracker@pothysswarnamahal.com",
+  full_name: "HNA Tracker Operator",
+  is_active: true,
+  roles: [{ id: 1, code: "super_admin" as const, name: "Super Admin" }],
+  permissions: ["dashboard.view", "reports.export"],
+  created_at: "2026-12-05T00:00:00Z",
+};
+
+describe("HNA Tracker Simplified Frontend & Sheet-Driven Suite", () => {
   beforeEach(() => {
     localStorage.clear();
     vi.restoreAllMocks();
@@ -51,51 +62,91 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     expect(screen.getByText(/HNA Tracker Sign In/i)).toBeInTheDocument();
   });
 
-  it("renders mobile bottom navigation and drawer for authenticated session without User Management", async () => {
-    const mockUser = {
-      id: 1,
-      username: "HNA_TRACKER",
-      email: "hna-tracker@pothys-hna.local",
-      full_name: "HNA Tracker Operator",
-      is_active: true,
-      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
-      permissions: ["dashboard.view"],
-      created_at: "2026-12-05T00:00:00Z",
-    };
-
-    const getSpy = vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+  it("renders minimal 3-page navigation and real backend dashboard metrics without CRM/ERP bloat", async () => {
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
       if (url === "/auth/me") return { data: mockUser } as any;
-      if (url.startsWith("/events")) return { data: [] } as any;
-      if (url.startsWith("/branches")) return { data: [] } as any;
-      if (url.startsWith("/reports/dashboard")) {
+      if (url === "/reports/dashboard") {
         return {
           data: {
-            event: null,
+            event: {
+              id: 1,
+              event_code: "PSM-HNA-FEB",
+              event_name: "PSM HNI Event",
+              start_date: "2027-02-06",
+              end_date: "2027-02-07",
+              event_year: 2027,
+              is_year_confirmed: false,
+              status: "active",
+            },
             kpis: {
               total_target: 1000,
-              total_invited: 8,
-              personal_invitations: 8,
-              confirmed_customers: 4,
-              pending_responses: 3,
-              followups_completed: 8,
+              total_customers: 24,
+              total_employees: 5,
+              total_invited: 24,
+              personal_invitations: 24,
+              confirmed_customers: 10,
+              pending_responses: 14,
+              followups_completed: 0,
               unmatched_inviters: 0,
-              attendance_total_unique: 5,
-              day1_attended: 4,
-              day2_attended: 2,
-              gold_weight: 100,
-              diamond_cts: 2,
-              silver_weight: 50,
-              purchase_count: 1,
-              eligible_purchase_count: 1,
-              eligible_purchase_amount: 645000,
-              cross_branch_purchase_count: 1,
+              attendance_total_unique: 9,
+              day1_attended: 6,
+              day2_attended: 4,
+              gold_weight: 1450.5,
+              diamond_cts: 8.25,
+              silver_weight: 220,
+              purchase_count: 0,
+              eligible_purchase_count: 0,
+              eligible_purchase_amount: 0,
+              cross_branch_purchase_count: 0,
               incentive_policy_enabled: false,
-              incentive_records_count: 1,
+              incentive_records_count: 0,
               incentive_total_calculated: null,
             },
             source_progress: [],
             branch_progress: [],
-            employee_performance: [],
+            employee_performance: [
+              {
+                employee_id: 10,
+                employee_name: "Kavitha Ramesh",
+                branch_name: "Chromepet",
+                invited: 12,
+                confirmed: 6,
+                followups: 0,
+                attended: 5,
+                gold_weight: 900,
+                diamond_cts: 4,
+              },
+            ],
+          },
+        } as any;
+      }
+      if (url === "/reports/invitations") {
+        return {
+          data: {
+            report_type: "invitations",
+            count: 2,
+            rows: [
+              {
+                cust_id: "CHR-001",
+                customer_name: "Meenakshi Sundaram",
+                source: "Chromepet",
+                invitation_status: "Confirmed",
+                gold_weight: 900,
+                diamond_cts: 4,
+                silver_weight: 100,
+                attendance: "2027-02-06: Attended (Morning), 2027-02-07: Attended (Evening)",
+              },
+              {
+                cust_id: "PAD-002",
+                customer_name: "Suresh Babu",
+                source: "Padi",
+                invitation_status: "No response",
+                gold_weight: 550.5,
+                diamond_cts: 4.25,
+                silver_weight: 120,
+                attendance: "2027-02-06: No-show (Afternoon)",
+              },
+            ],
           },
         } as any;
       }
@@ -105,54 +156,193 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     localStorage.setItem("hna_access_token", "mock-jwt-token");
     localStorage.setItem("hna_user", JSON.stringify(mockUser));
 
-    renderApp("/");
+    const dashView = renderApp("/");
     const bottomNav = await screen.findByRole("navigation", { name: /Mobile Bottom Navigation/i });
-    expect(bottomNav).toBeInTheDocument();
     expect(bottomNav).toHaveTextContent("Dashboard");
     expect(bottomNav).toHaveTextContent("Customers");
-    expect(bottomNav).toHaveTextContent("Invites");
-    expect(bottomNav).toHaveTextContent("Follow-ups");
-    expect(bottomNav).toHaveTextContent("Attendance");
-    expect(screen.queryByText(/User Management/i)).not.toBeInTheDocument();
+    expect(bottomNav).toHaveTextContent("Settings");
 
-    // Verify permanent Invite Progress by Source table with all 13 entries and 1000 total
-    expect(await screen.findByText("Invite Progress by Source")).toBeInTheDocument();
+    // Removed CRM/ERP nav clutter must not exist
+    expect(bottomNav).not.toHaveTextContent("Follow-ups");
+    expect(bottomNav).not.toHaveTextContent("Purchases");
+    expect(screen.queryByText(/Eligible Purchases/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Pending Approval/i)).not.toBeInTheDocument();
+
+    // Real backend metrics, Invitation Status breakdown, and Feb 6 & Feb 7 session split render
+    expect(await screen.findByText("Active Customers")).toBeInTheDocument();
+    expect(screen.getByText("24")).toBeInTheDocument();
+    expect(screen.getByText("Invitation Status Breakdown")).toBeInTheDocument();
+    expect(screen.getByText("Feb 6 & Feb 7 Sessions")).toBeInTheDocument();
+    expect(screen.getByText("Kavitha Ramesh")).toBeInTheDocument();
+
+    // Permanent Invite Progress by Source table (13 sources + TOTAL = 1000)
+    expect(screen.getByText("Invite Progress by Source")).toBeInTheDocument();
     for (const src of [
       "Chromepet", "Padi", "PNM", "KPM", "Pondy", "TPJ", "SLM",
       "CBE", "TVL", "NGL", "TVM", "VLY", "Other marketing", "TOTAL",
     ]) {
-      expect(screen.getByText(src)).toBeInTheDocument();
+      expect(screen.getAllByText(src).length).toBeGreaterThanOrEqual(1);
     }
     expect(screen.getAllByText("1000").length).toBeGreaterThanOrEqual(1);
 
-    // Open mobile drawer and verify simplified 8-section navigation + Logout
-    fireEvent.click(screen.getByRole("button", { name: /Open navigation menu/i }));
-    expect(await screen.findByText(/HNA Tracker Menu/i)).toBeInTheDocument();
-    expect(screen.getAllByText("Purchases").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText("Reports").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText("Settings").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByRole("button", { name: /Logout/i }).length).toBeGreaterThanOrEqual(1);
+    // Removed routes safely redirect to Dashboard
+    dashView.unmount();
+    const oldRouteView = renderApp("/purchases");
+    expect((await screen.findAllByText("Invite Progress by Source")).length).toBeGreaterThanOrEqual(1);
+    oldRouteView.unmount();
+  });
+
+  it("displays all 13 Guest Tracker fields on Customers page, supports ID/name/mobile search, and edits details", async () => {
+    const mockCustomer = {
+      id: 101,
+      external_customer_id: "CHR-1001",
+      customer_name: "Anitha Krishnan",
+      mobile_number: "9840777888",
+      customer_category: "New HNI",
+      gold_weight: "250.500",
+      diamond_cts: "3.250",
+      silver_weight: "75.000",
+      is_active: true,
+      last_synced_at: "2026-12-19T08:15:00Z",
+      invitations: [
+        {
+          id: 201,
+          event_id: 1,
+          source: "Chromepet",
+          inviting_employee_id: 10,
+          inviting_employee_name: "Kavitha Ramesh",
+          original_inviter_name: "Kavitha Ramesh",
+          inviting_branch_id: 1,
+          inviting_branch_name: "Chromepet",
+          invitation_status: "No response",
+          match_status: "matched",
+          is_personal_invitation: true,
+          attendance_records: [
+            {
+              id: 301,
+              invitation_id: 201,
+              event_date: "2027-02-06",
+              attendance_status: "Attended",
+              time_slot: "Morning",
+              created_at: "",
+              updated_at: "",
+            },
+            {
+              id: 302,
+              invitation_id: 201,
+              event_date: "2027-02-07",
+              attendance_status: "No-show",
+              time_slot: "Evening",
+              created_at: "",
+              updated_at: "",
+            },
+          ],
+          followups: [],
+        },
+      ],
+      created_at: "",
+      updated_at: "",
+    };
+
+    const getSpy = vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      if (url === "/auth/me") return { data: mockUser } as any;
+      if (url.startsWith("/events")) {
+        return {
+          data: [{ id: 1, event_code: "HNA-FEB", event_name: "HNA Showcase", start_date: "2027-02-06", end_date: "2027-02-07", is_year_confirmed: false, status: "active", total_target: 1000, source_targets: [], created_at: "", updated_at: "" }],
+        } as any;
+      }
+      if (url === "/customers/101") return { data: mockCustomer } as any;
+      if (url.startsWith("/customers")) {
+        return {
+          data: { items: [mockCustomer], total: 1, page: 1, page_size: 50, total_pages: 1 },
+        } as any;
+      }
+      if (url.startsWith("/employees")) {
+        return {
+          data: {
+            items: [
+              { id: 10, employee_code: "EMP-10", employee_name: "Kavitha Ramesh", normalized_name: "kavitha ramesh", current_branch_id: 1, current_branch_name: "Chromepet", is_active: true, branch_history: [], created_at: "", updated_at: "" },
+            ],
+            total: 1,
+            page: 1,
+            page_size: 200,
+          },
+        } as any;
+      }
+      return { data: [] } as any;
+    });
+
+    const patchSpy = vi.spyOn(apiClient, "patch").mockResolvedValue({ data: mockCustomer } as any);
+    const putSpy = vi.spyOn(apiClient, "put").mockResolvedValue({ data: {} } as any);
+
+    localStorage.setItem("hna_access_token", "mock-jwt-token");
+    localStorage.setItem("hna_user", JSON.stringify(mockUser));
+
+    renderApp("/customers");
+
+    // Verify mapped sheet fields are displayed cleanly
+    expect((await screen.findAllByText("CHR-1001")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Anitha Krishnan").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("9840777888").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("New HNI").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Chromepet").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Kavitha Ramesh").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("No response").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/Attended · Morning/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/No-show · Evening/i).length).toBeGreaterThanOrEqual(1);
+
+    // Search passes query by Cust ID / name / mobile to backend, and Source filter passes source param
+    fireEvent.change(screen.getByLabelText(/Search customers/i), { target: { value: "CHR-1001" } });
+    expect(getSpy).toHaveBeenCalledWith(expect.stringContaining("search=CHR-1001"));
+
+    fireEvent.change(screen.getByLabelText(/Filter by Source/i), { target: { value: "Padi" } });
+    expect(getSpy).toHaveBeenCalledWith(expect.stringContaining("source=Padi"));
+
+    // Open Customer Detail Modal & edit mobile number
+    fireEvent.click(await screen.findByRole("button", { name: /View Anitha Krishnan/i }));
+    expect(await screen.findByText(/Feb 6th Session/i)).toBeInTheDocument();
+    expect(screen.getByText(/Silver Weight/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Edit Details/i }));
+    expect(screen.getByText(/Google Sheets connection is read-only/i)).toBeInTheDocument();
+    const mobileInput = screen.getByDisplayValue("9840777888");
+    fireEvent.change(mobileInput, { target: { value: "9840111222" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+
+    expect(await screen.findByText(/Updated Anitha Krishnan/i)).toBeInTheDocument();
+    expect(patchSpy).toHaveBeenCalledWith(
+      "/customers/101",
+      expect.objectContaining({ mobile_number: "9840111222" })
+    );
+    expect(putSpy).not.toHaveBeenCalled();
+
+    // Verify invitation & attendance-only edit skips unnecessary PATCH /customers
+    patchSpy.mockClear();
+    putSpy.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: /Edit Details/i }));
+    fireEvent.change(screen.getByDisplayValue("No response"), { target: { value: "Confirmed" } });
+    fireEvent.change(screen.getByDisplayValue("Evening"), { target: { value: "Afternoon" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+
+    expect(await screen.findByText(/Updated Anitha Krishnan/i)).toBeInTheDocument();
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy).toHaveBeenCalledWith("/invitations/201", { invitation_status: "Confirmed" });
+    expect(putSpy).toHaveBeenCalledWith("/attendance", {
+      invitation_id: 201,
+      event_date: "2027-02-07",
+      attendance_status: "No-show",
+      time_slot: "Afternoon",
+    });
   });
 
   it("formats INR currency and badge variants accurately", () => {
     expect(formatINR(645000)).toContain("6,45,000");
     expect(statusVariant("Confirmed")).toBe("success");
     expect(statusVariant("ambiguous")).toBe("warning");
-    expect(statusVariant("ineligible_outside_dates")).toBe("danger");
+    expect(statusVariant("No-show")).toBe("danger");
   });
 
   it("manages employees (create, edit with branch transfer, deactivate) inside Settings", async () => {
-    const mockUser = {
-      id: 1,
-      username: "HNA_TRACKER",
-      email: "hna-tracker@pothys-hna.local",
-      full_name: "HNA Tracker Operator",
-      is_active: true,
-      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
-      permissions: ["dashboard.view"],
-      created_at: "2026-12-05T00:00:00Z",
-    };
-
     const branches = [
       { id: 1, branch_code: "CHR", branch_name: "Chromepet", is_participating: true, is_active: true, created_at: "", updated_at: "" },
       { id: 2, branch_code: "PAD", branch_name: "Padi", is_participating: true, is_active: true, created_at: "", updated_at: "" },
@@ -176,7 +366,7 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
       },
     ];
 
-    const getSpy = vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
       if (url === "/auth/me") return { data: mockUser } as any;
       if (url.startsWith("/events")) return { data: [] } as any;
       if (url.startsWith("/branches")) return { data: branches } as any;
@@ -226,8 +416,8 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     renderApp("/settings");
     expect(await screen.findByText("Employee Management")).toBeInTheDocument();
     expect(await screen.findByText("Arjun Nair")).toBeInTheDocument();
+    expect(screen.queryByText(/Import Excel Sheet/i)).not.toBeInTheDocument();
 
-    // Add Employee workflow
     fireEvent.click(screen.getByRole("button", { name: /Add Employee/i }));
     fireEvent.change(screen.getByLabelText(/Employee Code/i), { target: { value: "EMP-PAD-02" } });
     fireEvent.change(screen.getByLabelText(/Employee Name/i), { target: { value: "Deepa Menon" } });
@@ -240,268 +430,21 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
       expect.objectContaining({ employee_code: "EMP-PAD-02", employee_name: "Deepa Menon", current_branch_id: 2 })
     );
 
-    // Edit + transfer branch workflow
     fireEvent.click(screen.getAllByRole("button", { name: /^Edit$/i })[0]);
     fireEvent.change(screen.getByLabelText(/Branch Assignment/i), { target: { value: "2" } });
     fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
 
     expect(await screen.findByText(/Updated Arjun Nair/i)).toBeInTheDocument();
-    expect(postSpy).toHaveBeenCalledWith(
-      "/employees/10/transfer",
-      expect.objectContaining({ new_branch_id: 2 })
-    );
+    expect(postSpy).toHaveBeenCalledWith("/employees/10/transfer", expect.objectContaining({ new_branch_id: 2 }));
 
-    // Deactivate toggle workflow
     fireEvent.click(screen.getAllByRole("button", { name: /^Deactivate$/i })[0]);
     expect(await screen.findByText(/Arjun Nair marked Inactive/i)).toBeInTheDocument();
     expect(patchSpy).toHaveBeenCalledWith("/employees/10", { is_active: false });
   });
 
-  it("supports recording purchases, reconciliation resolution, adjustments, and shows pending incentive policy", async () => {
-    const mockUser = {
-      id: 1,
-      username: "HNA_TRACKER",
-      email: "hna-tracker@pothys-hna.local",
-      full_name: "HNA Tracker Operator",
-      is_active: true,
-      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
-      permissions: ["dashboard.view"],
-      created_at: "2026-12-05T00:00:00Z",
-    };
-
-    const events = [
-      {
-        id: 1,
-        event_code: "HNA-FEB-2027",
-        event_name: "HNA Event Feb 6 & 7",
-        start_date: "2027-02-06",
-        end_date: "2027-02-07",
-        event_year: 2027,
-        is_year_confirmed: false,
-        status: "active",
-        total_target: 1000,
-        source_targets: [],
-        created_at: "",
-        updated_at: "",
-      },
-    ];
-    const branches = [
-      { id: 1, branch_code: "CHR", branch_name: "Chromepet", is_participating: true, is_active: true, created_at: "", updated_at: "" },
-      { id: 2, branch_code: "PAD", branch_name: "Padi", is_participating: true, is_active: true, created_at: "", updated_at: "" },
-    ];
-    const customers = [
-      {
-        id: 101,
-        external_customer_id: "SYN-CUST-1002",
-        customer_name: "Meenakshi Sundaram",
-        mobile_number: "9876543211",
-        gold_weight: "50",
-        diamond_cts: "1",
-        silver_weight: "0",
-        created_at: "",
-        updated_at: "",
-      },
-    ];
-
-    let reconQueue = [
-      {
-        id: 20,
-        purchase_id: 99,
-        invoice_number: "INV-UNMATCHED-01",
-        invoice_date: "2027-02-06",
-        purchasing_branch_name: "Padi",
-        customer_name_raw: "Walkin Meenakshi",
-        external_customer_id: "UNK-99",
-        mobile_number_raw: null,
-        total_amount: "120000.00",
-        reason: "unmatched_external_customer_id",
-        candidate_customer_ids: [101],
-        status: "pending",
-        resolved_customer_id: null,
-        notes: null,
-        created_at: "",
-      },
-    ];
-
-    let purchases: any[] = [
-      {
-        id: 5,
-        event_id: 1,
-        invoice_number: "INV-PADI-500",
-        invoice_date: "2027-02-06",
-        purchasing_branch_id: 2,
-        purchasing_branch_name: "Padi",
-        customer_id: 101,
-        customer_name: "Meenakshi Sundaram",
-        external_customer_id: "SYN-CUST-1002",
-        total_amount: "200000.00",
-        net_amount: "200000.00",
-        gold_weight: "20.000",
-        diamond_cts: "0.000",
-        silver_weight: "0.000",
-        is_event_date_eligible: true,
-        reconciliation_status: "matched",
-        items: [],
-        attribution: {
-          id: 1,
-          purchase_id: 5,
-          original_inviting_employee_id: 10,
-          original_inviting_employee_name: "Arjun Nair",
-          original_inviting_branch_id: 1,
-          original_inviting_branch_name: "Chromepet",
-          purchasing_branch_id: 2,
-          purchasing_branch_name: "Padi",
-          is_cross_branch: true,
-          attribution_status: "eligible_pending_policy",
-          created_at: "",
-        },
-        adjustments: [],
-        created_at: "",
-        updated_at: "",
-      },
-    ];
-
-    const policies = [
-      {
-        id: 1,
-        event_id: 1,
-        policy_name: "HNA Event Incentive Policy (Pending Approval)",
-        status: "pending_management_approval",
-        is_calculation_enabled: false,
-        formula_config: { formula_defined: false },
-      },
-    ];
-
-    const incentives = [
-      {
-        id: 1,
-        event_id: 1,
-        policy_id: 1,
-        purchase_attribution_id: 1,
-        invoice_number: "INV-PADI-500",
-        customer_name: "Meenakshi Sundaram",
-        employee_id: 10,
-        employee_name: "Arjun Nair",
-        branch_id: 1,
-        branch_name: "Chromepet",
-        purchasing_branch_name: "Padi",
-        is_cross_branch: true,
-        eligible_amount: "200000.00",
-        calculated_incentive_amount: null,
-        status: "policy_pending",
-        created_at: "",
-      },
-    ];
-
-    const getSpy = vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
-      if (url === "/auth/me") return { data: mockUser } as any;
-      if (url.startsWith("/events")) return { data: events } as any;
-      if (url.startsWith("/branches")) return { data: branches } as any;
-      if (url.startsWith("/customers")) return { data: { items: customers, total: 1, page: 1, page_size: 200 } } as any;
-      if (url.startsWith("/purchases/reconciliation")) return { data: reconQueue } as any;
-      if (url.startsWith("/purchases")) return { data: purchases } as any;
-      if (url.startsWith("/incentives/policies")) return { data: policies } as any;
-      if (url.startsWith("/incentives")) return { data: incentives } as any;
-      return { data: [] } as any;
-    });
-
-    const postSpy = vi.spyOn(apiClient, "post").mockImplementation(async (url: string, body: any) => {
-      if (url === "/purchases") {
-        const created = {
-          ...purchases[0],
-          id: 6,
-          invoice_number: body.invoice_number,
-          total_amount: String(body.total_amount),
-          net_amount: String(body.total_amount),
-        };
-        purchases = [created, ...purchases];
-        return { data: created } as any;
-      }
-      if (url === "/purchases/reconciliation/20/resolve") {
-        reconQueue = [];
-        return { data: { id: 20, status: "resolved", resolved_customer_id: body.customer_id } } as any;
-      }
-      if (url === "/purchases/5/adjustments") {
-        purchases = purchases.map((p) =>
-          p.id === 5
-            ? {
-                ...p,
-                net_amount: "150000.00",
-                adjustments: [
-                  {
-                    id: 7,
-                    purchase_id: 5,
-                    adjustment_type: body.adjustment_type,
-                    adjustment_date: body.adjustment_date,
-                    adjustment_amount: String(body.adjustment_amount),
-                    reason: body.reason,
-                    reference_credit_note: body.reference_credit_note,
-                    created_at: "",
-                  },
-                ],
-              }
-            : p
-        );
-        return { data: { id: 7 } } as any;
-      }
-      return { data: {} } as any;
-    });
-
-    localStorage.setItem("hna_access_token", "mock-jwt-token");
-    localStorage.setItem("hna_user", JSON.stringify(mockUser));
-
-    renderApp("/purchases");
-    expect(await screen.findByText("Purchases & Attribution")).toBeInTheDocument();
-    expect(await screen.findByText(/INV-UNMATCHED-01/i)).toBeInTheDocument();
-    expect(await screen.findByText(/Pending Management Approval/i)).toBeInTheDocument();
-    expect(await screen.findByText(/Pending formula/i)).toBeInTheDocument();
-
-    // 1. Resolve reconciliation item
-    fireEvent.click(screen.getByRole("button", { name: /Match Customer/i }));
-    await screen.findByRole("option", { name: /Meenakshi Sundaram/i });
-    fireEvent.change(screen.getByLabelText(/Select Verified Customer/i), { target: { value: "101" } });
-    fireEvent.click(screen.getByRole("button", { name: /Confirm Match/i }));
-    expect(await screen.findByText(/Bill #INV-UNMATCHED-01 matched/i)).toBeInTheDocument();
-
-    // 2. Verify raw ERP validation blocks empty submission, and server search queries all customers
-    fireEvent.click(screen.getByRole("button", { name: /Record Purchase/i }));
-    await screen.findByRole("option", { name: /Meenakshi Sundaram/i });
-
-    fireEvent.change(screen.getByLabelText(/Purchasing Branch/i), { target: { value: "2" } });
-    fireEvent.change(screen.getByLabelText(/Invoice \/ Bill Number/i), { target: { value: "INV-PADI-600" } });
-    fireEvent.change(screen.getByLabelText(/Bill Amount \(INR\)/i), { target: { value: "175000" } });
-
-    fireEvent.click(screen.getByRole("button", { name: /Unmatched \/ ERP Details/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Save Purchase/i }));
-    expect(await screen.findByText(/Enter at least one customer detail/i)).toBeInTheDocument();
-
-    // Switch back to Known HNA Customer and verify server-side search parameter
-    fireEvent.click(screen.getByRole("button", { name: /Known HNA Customer/i }));
-    fireEvent.change(screen.getByLabelText(/Filter customer dropdown/i), { target: { value: "Meenakshi" } });
-    await screen.findByRole("option", { name: /Meenakshi Sundaram/i });
-    expect(getSpy).toHaveBeenCalledWith(expect.stringContaining("/customers?page=1&page_size=100&search=Meenakshi"));
-
-    fireEvent.change(screen.getByLabelText(/Select Invited Customer/i), { target: { value: "101" } });
-    fireEvent.click(screen.getByRole("button", { name: /Save Purchase/i }));
-
-    expect(await screen.findByText(/Bill #INV-PADI-600 recorded and credited to Arjun Nair/i)).toBeInTheDocument();
-    expect(postSpy).toHaveBeenCalledWith(
-      "/purchases",
-      expect.objectContaining({ invoice_number: "INV-PADI-600", customer_id: 101, purchasing_branch_id: 2 })
-    );
-
-    // 3. Record a return/adjustment
-    fireEvent.click(screen.getAllByRole("button", { name: /Return \/ Cancel/i })[0]);
-    fireEvent.change(screen.getByLabelText(/Adjustment Amount \(INR\)/i), { target: { value: "50000" } });
-    fireEvent.change(screen.getByLabelText(/^Reason \*$/i), { target: { value: "Partial ring return" } });
-    fireEvent.click(screen.getByRole("button", { name: /Save Adjustment/i }));
-    expect(await screen.findByText(/Adjustment recorded for Bill #INV-PADI-600/i)).toBeInTheDocument();
-  });
-
   it("distinguishes connection, rate-limit, server, and 401 credential errors on LoginPage", async () => {
     const postSpy = vi.spyOn(apiClient, "post");
 
-    // 1. Network/CORS error (!err.response) must NOT show "Invalid Credentials"
     postSpy.mockRejectedValueOnce(new AxiosError("Network Error", "ERR_NETWORK"));
     renderApp("/login");
     fireEvent.change(screen.getByLabelText(/^Username$/i), { target: { value: "HNA_TRACKER" } });
@@ -510,7 +453,6 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     expect(await screen.findByText("Connection Error")).toBeInTheDocument();
     expect(screen.queryByText("Invalid Credentials")).not.toBeInTheDocument();
 
-    // 2. Server 500 error must show "Server Error", not "Invalid Credentials"
     postSpy.mockRejectedValueOnce(
       new AxiosError("Internal Server Error", "ERR_BAD_RESPONSE", undefined, undefined, {
         status: 500,
@@ -523,7 +465,6 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
     expect(await screen.findByText("Server Error")).toBeInTheDocument();
 
-    // 3. HTTP 401 shows "Invalid Credentials"
     postSpy.mockRejectedValueOnce(
       new AxiosError("Unauthorized", "ERR_BAD_REQUEST", undefined, undefined, {
         status: 401,
@@ -539,27 +480,15 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
   });
 
   it("handles full frontend login, session persistence, logout, and subsequent login", async () => {
-    const mockUser = {
-      id: 1,
-      username: "HNA_TRACKER",
-      email: "hna-tracker@pothysswarnamahal.com",
-      full_name: "HNA Tracker Operator",
-      is_active: true,
-      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
-      permissions: ["dashboard.view"],
-      created_at: "2026-12-17T08:09:45Z",
-    };
-
     vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
       if (url === "/auth/me") return { data: mockUser } as any;
-      if (url.startsWith("/events")) return { data: [] } as any;
-      if (url.startsWith("/branches")) return { data: [] } as any;
       if (url.startsWith("/reports/dashboard")) {
         return {
           data: {
             event: null,
             kpis: {
               total_target: 1000,
+              total_customers: 0,
               total_invited: 0,
               personal_invitations: 0,
               confirmed_customers: 0,
@@ -592,12 +521,7 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     const postSpy = vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
       if (url === "/auth/login") {
         return {
-          data: {
-            access_token: "fresh-jwt-token",
-            token_type: "bearer",
-            expires_in_minutes: 480,
-            user: mockUser,
-          },
+          data: { access_token: "fresh-jwt-token", token_type: "bearer", expires_in_minutes: 480, user: mockUser },
         } as any;
       }
       if (url === "/auth/logout") {
@@ -615,241 +539,22 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     expect(localStorage.getItem("hna_access_token")).toBe("fresh-jwt-token");
     expect(postSpy).toHaveBeenCalledWith("/auth/login", { username: "HNA_TRACKER", password: "test-secret" });
 
-    // Unmount and remount at "/" to verify session persistence from localStorage
     firstRender.unmount();
     renderApp("/");
     expect(await screen.findByText("Invite Progress by Source")).toBeInTheDocument();
 
-    // Open mobile menu and logout
-    fireEvent.click(screen.getByRole("button", { name: /Open navigation menu/i }));
     fireEvent.click((await screen.findAllByRole("button", { name: /Logout/i }))[0]);
-
     expect(await screen.findByText(/HNA Tracker Sign In/i)).toBeInTheDocument();
     expect(localStorage.getItem("hna_access_token")).toBeNull();
     expect(postSpy).toHaveBeenCalledWith("/auth/logout");
 
-    // Subsequent login works cleanly
     fireEvent.change(screen.getByLabelText(/^Username$/i), { target: { value: "hna_tracker" } });
     fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: "test-secret" } });
     fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
     expect(await screen.findByText("Invite Progress by Source")).toBeInTheDocument();
   });
 
-  it("completes Excel import preview, validation warnings/errors, confirm, and live dashboard rendering", async () => {
-    const mockUser = {
-      id: 1,
-      username: "HNA_TRACKER",
-      email: "hna-tracker@pothysswarnamahal.com",
-      full_name: "HNA Tracker Operator",
-      is_active: true,
-      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
-      permissions: ["dashboard.view"],
-      created_at: "2026-12-17T08:09:45Z",
-    };
-
-    const events = [
-      {
-        id: 1,
-        event_code: "PSM-HNA-FEB",
-        event_name: "Pothys Swarna Mahal HNA Showcase",
-        start_date: "2027-02-06",
-        end_date: "2027-02-07",
-        event_year: 2027,
-        is_year_confirmed: false,
-        status: "active",
-        total_target: 1000,
-        source_targets: [],
-        created_at: "",
-        updated_at: "",
-      },
-    ];
-
-    const previewPayload = {
-      batch_id: 55,
-      event_id: 1,
-      file_name: "master_tracker.xlsx",
-      file_hash: "abc123",
-      detected_sheets: ["Guest Tracker", "Notes"],
-      selected_sheet: "Guest Tracker",
-      header_row: 23,
-      detected_columns: [
-        { column_letter: "B", header: "Cust ID", key: "B::Cust ID" },
-        { column_letter: "C", header: "Customers Name", key: "C::Customers Name" },
-        { column_letter: "F", header: "Source", key: "F::Source" },
-      ],
-      column_mapping: {
-        external_customer_id: "B::Cust ID",
-        customer_name: "C::Customers Name",
-        source: "F::Source",
-      },
-      validation_anomalies: [],
-      section_a_targets: [],
-      summary: {
-        total_non_empty_rows: 2,
-        blank_rows_skipped: 10,
-        new_count: 1,
-        updated_count: 0,
-        unchanged_count: 0,
-        conflicting_count: 0,
-        rejected_count: 1,
-        employee_matched_count: 1,
-        employee_ambiguous_count: 0,
-        employee_unmatched_count: 0,
-        error_count: 1,
-        warning_count: 0,
-      },
-      rows: [
-        {
-          row_number: 24,
-          classification: "new",
-          external_customer_id: "XLS-901",
-          customer_name: "Lakshmi Iyer",
-          source: "Chromepet",
-          employee_match_status: "matched",
-          matched_employee_name: "Arjun Nair",
-          candidate_employees: [],
-          invitation_status: "Confirmed",
-          errors: [],
-          warnings: [],
-          changes: {},
-        },
-        {
-          row_number: 25,
-          classification: "rejected",
-          external_customer_id: "BAD!",
-          customer_name: null,
-          source: "Padi",
-          employee_match_status: "unmatched",
-          candidate_employees: [],
-          invitation_status: "No response",
-          errors: [{ field: "customer_name", code: "MISSING_CUSTOMER_NAME", message: "Customers Name is required" }],
-          warnings: [],
-          changes: {},
-        },
-      ],
-      status: "previewed",
-    };
-
-    const batches = [
-      {
-        id: 50,
-        event_id: 1,
-        import_type: "master_tracker",
-        file_name: "prior_sheet.xlsx",
-        file_hash: "xyz",
-        sheet_name: "Guest Tracker",
-        status: "confirmed",
-        validation_anomalies: [],
-        summary_stats: { applied_new: 12, applied_updated: 3, rejected_count: 1 },
-        created_at: "2026-12-17T08:00:00Z",
-        confirmed_at: "2026-12-17T08:01:00Z",
-      },
-    ];
-
-    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
-      if (url === "/auth/me") return { data: mockUser } as any;
-      if (url.startsWith("/events")) return { data: events } as any;
-      if (url === "/imports") return { data: batches } as any;
-      if (url.startsWith("/reports/dashboard")) {
-        return {
-          data: {
-            event: events[0],
-            kpis: {
-              total_target: 1000,
-              total_customers: 42,
-              total_employees: 8,
-              total_invited: 42,
-              personal_invitations: 40,
-              confirmed_customers: 25,
-              pending_responses: 12,
-              followups_completed: 30,
-              followups_pending: 5,
-              unmatched_inviters: 0,
-              attendance_total_unique: 18,
-              day1_attended: 14,
-              day2_attended: 9,
-              gold_weight: 500,
-              diamond_cts: 12,
-              silver_weight: 100,
-              purchase_count: 3,
-              eligible_purchase_count: 3,
-              eligible_purchase_amount: 950000,
-              cross_branch_purchase_count: 2,
-              incentive_policy_enabled: false,
-              incentive_records_count: 3,
-              incentive_total_calculated: null,
-            },
-            source_progress: [],
-            branch_progress: [
-              { branch_id: 1, branch_code: "CHR", branch_name: "Chromepet", invite_target: 300, invited: 22, confirmed: 15, attended: 10, followups: 12, gold_weight: 300, diamond_cts: 7 },
-            ],
-            employee_performance: [
-              { employee_id: 10, employee_name: "Arjun Nair", branch_name: "Chromepet", invited: 15, confirmed: 10, followups: 8, attended: 7, gold_weight: 210, diamond_cts: 5 },
-            ],
-          },
-        } as any;
-      }
-      return { data: [] } as any;
-    });
-
-    const postSpy = vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
-      if (url === "/imports/preview") return { data: previewPayload } as any;
-      if (url === "/imports/55/confirm") {
-        return {
-          data: {
-            ...previewPayload,
-            status: "confirmed",
-            summary: { ...previewPayload.summary, applied_new: 1, applied_updated: 0, skipped_unchanged: 0, skipped_conflicts: 0, rejected_count: 1 },
-          },
-        } as any;
-      }
-      return { data: {} } as any;
-    });
-
-    localStorage.setItem("hna_access_token", "mock-jwt-token");
-    localStorage.setItem("hna_user", JSON.stringify(mockUser));
-
-    // Verify Excel Import page renders history, uploads & previews, shows blocking errors, and confirms
-    const impView = renderApp("/imports");
-    expect(await screen.findByText("prior_sheet.xlsx")).toBeInTheDocument();
-
-    const fileInput = screen.getByLabelText(/Excel File/i) as HTMLInputElement;
-    const testFile = new File(["dummy"], "master_tracker.xlsx", {
-      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    });
-    fireEvent.change(fileInput, { target: { files: [testFile] } });
-    fireEvent.click(screen.getByRole("button", { name: /Preview File/i }));
-
-    expect(await screen.findByText(/Lakshmi Iyer/i)).toBeInTheDocument();
-    expect(await screen.findByText(/Blocking Errors \(1 rows rejected\)/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Download Error Report/i })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /Confirm Import/i }));
-    expect(await screen.findByText(/Import confirmed: 1 added, 0 updated/i)).toBeInTheDocument();
-    expect(postSpy).toHaveBeenCalledWith("/imports/55/confirm", { conflict_strategy: "skip_conflicts" });
-
-    // Verify Dashboard renders live database stats for customers, staff, branches, and employees
-    impView.unmount();
-    renderApp("/");
-    expect(await screen.findByText("Participating Branch Performance")).toBeInTheDocument();
-    expect(await screen.findByText("Total Customers")).toBeInTheDocument();
-    expect(await screen.findByText("Active Employees")).toBeInTheDocument();
-    expect(await screen.findByText("Pending Approval")).toBeInTheDocument();
-    expect(await screen.findByText("Arjun Nair")).toBeInTheDocument();
-  });
-
-  it("removes Google Sheets configuration routes/controls and displays LiveSyncWatcher status, errors, and automatic refresh", async () => {
-    const mockUser = {
-      id: 1,
-      username: "HNA_TRACKER",
-      email: "hna-tracker@pothys-hna.local",
-      full_name: "HNA Tracker Operator",
-      is_active: true,
-      roles: [{ id: 1, code: "super_admin", name: "Super Admin" }],
-      permissions: ["dashboard.view", "imports.write", "settings.write"],
-      created_at: "2026-12-05T00:00:00Z",
-    };
-
+  it("removes Google Sheets configuration routes/controls and preserves LiveSyncWatcher status, error alerts, and auto-refresh", async () => {
     let currentRev = "r2-a2";
     let dashCustCount = 22;
     let syncErrorMsg: string | null = null;
@@ -871,9 +576,6 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
           },
         } as any;
       }
-      if (url.startsWith("/events")) {
-        return { data: [{ id: 1, event_code: "HNA-2027", event_name: "HNA Event", status: "active", total_target: 1000, source_targets: [], is_year_confirmed: false, created_at: "" }] } as any;
-      }
       if (url.startsWith("/reports/dashboard")) {
         return {
           data: {
@@ -885,9 +587,8 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
               total_invited: dashCustCount,
               personal_invitations: dashCustCount,
               confirmed_customers: 4,
-              pending_responses: 6,
-              followups_completed: 2,
-              followups_pending: 2,
+              pending_responses: 18,
+              followups_completed: 0,
               unmatched_inviters: 0,
               attendance_total_unique: 1,
               day1_attended: 1,
@@ -915,20 +616,16 @@ describe("HNA Tracker Mobile-First & Single Login Suite", () => {
     localStorage.setItem("hna_access_token", "mock-jwt-token");
     localStorage.setItem("hna_user", JSON.stringify(mockUser));
 
-    // Visiting removed /sheets-sync route redirects cleanly to Dashboard without exposing configuration UI
     const view = renderApp("/sheets-sync");
     expect((await screen.findAllByText("22")).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/Inspect & Connect Google Spreadsheet/i)).not.toBeInTheDocument();
-    expect(screen.queryByPlaceholderText(/Paste ID/i)).not.toBeInTheDocument();
     expect((await screen.findAllByText(/Auto-Sync Active/i)).length).toBeGreaterThanOrEqual(1);
 
-    // Revision bump + manual refresh invalidates dashboard queries and reflects synced count 37
     currentRev = "r3-a9";
     dashCustCount = 37;
     fireEvent.click(screen.getAllByRole("button", { name: /Refresh synchronized data/i })[0]);
     expect((await screen.findAllByText("37")).length).toBeGreaterThanOrEqual(1);
 
-    // Error state surfaces clearly when backend synchronization fails
     view.unmount();
     lastSyncStatus = "error";
     syncErrorMsg = "Google Sheets API temporarily unreachable";
