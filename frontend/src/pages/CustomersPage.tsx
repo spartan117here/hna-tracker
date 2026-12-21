@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit3, Eye, FileSpreadsheet, RefreshCw, Search } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
-import type { AttendanceRecord, Customer, Employee, EventItem, PaginatedResponse } from "../types/api";
+import type { AttendanceRecord, Customer, Employee, EventItem, PaginatedResponse, WorksheetSnapshot } from "../types/api";
 import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
 import { fetchAllPaginated } from "../utils/paginatedFetch";
 import { OFFICIAL_SOURCES } from "../utils/sources";
@@ -93,6 +93,11 @@ export const CustomersPage: React.FC = () => {
       if (sourceFilter) params.set("source", sourceFilter);
       return (await apiClient.get<PaginatedResponse<Customer>>(`/customers?${params.toString()}`)).data;
     },
+  });
+
+  const snapshotQuery = useQuery({
+    queryKey: ["sheets-snapshot"],
+    queryFn: async () => (await apiClient.get<WorksheetSnapshot>("/sheets-sync/snapshot")).data,
   });
 
   const employeesQuery = useQuery({
@@ -249,6 +254,13 @@ export const CustomersPage: React.FC = () => {
     onError: (err) => setFeedback({ type: "error", text: extractErrorMessage(err) }),
   });
 
+  const rawSnapshot = snapshotQuery.data;
+  const dynamicSources =
+    rawSnapshot && typeof rawSnapshot === "object" && !Array.isArray(rawSnapshot) && rawSnapshot.section_a_present
+      ? rawSnapshot.section_a_rows.map((r) => r.canonical_source || r.source).filter(Boolean)
+      : [];
+  const mergedFilterSources = Array.from(new Set([...dynamicSources, ...OFFICIAL_SOURCES]));
+
   const items = customersQuery.data?.items || [];
   const modalCustomer =
     selectedCustomer && !isEditing
@@ -256,9 +268,9 @@ export const CustomersPage: React.FC = () => {
       : selectedCustomer;
   const modalInvitation = modalCustomer ? pickPrimaryInvitation(modalCustomer, activeEvent?.id) : undefined;
   const sourceOptions =
-    modalInvitation?.source && !OFFICIAL_SOURCES.includes(modalInvitation.source as (typeof OFFICIAL_SOURCES)[number])
-      ? [modalInvitation.source, ...OFFICIAL_SOURCES]
-      : [...OFFICIAL_SOURCES];
+    modalInvitation?.source && !mergedFilterSources.includes(modalInvitation.source)
+      ? [modalInvitation.source, ...mergedFilterSources]
+      : mergedFilterSources;
   const totalCount = customersQuery.data?.total ?? items.length;
   const totalPages = Math.max(1, customersQuery.data?.total_pages || 1);
 
@@ -320,7 +332,7 @@ export const CustomersPage: React.FC = () => {
             className="w-full sm:w-52 min-h-[44px] px-3 py-2 border border-slate-300 rounded-md bg-white text-sm"
           >
             <option value="">All Sources</option>
-            {OFFICIAL_SOURCES.map((src) => (
+            {mergedFilterSources.map((src) => (
               <option key={src} value={src}>
                 {src}
               </option>

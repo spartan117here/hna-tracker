@@ -7,6 +7,7 @@ import type { QueryClient } from "@tanstack/react-query";
 export function invalidateHnaOperationalQueries(qc: QueryClient): void {
   const keys = [
     ["dashboard"],
+    ["sheets-snapshot"],
     ["dashboard-invitations"],
     ["report"],
     ["events"],

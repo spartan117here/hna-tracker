@@ -2,7 +2,7 @@ import hashlib
 import hmac
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
@@ -27,6 +27,7 @@ from app.schemas.sync import (
     SheetSyncSourceCreate,
     SheetSyncSourceOut,
     SheetSyncSourceUpdate,
+    WorksheetSnapshotOut,
 )
 from app.services.audit_service import log_audit
 from app.services.google_sheets_client import get_google_sheets_client
@@ -34,6 +35,7 @@ from app.services.google_sheets_sync_service import (
     approve_and_execute_initial_sync,
     create_sync_source,
     get_live_sync_revision,
+    get_published_worksheet_snapshot,
     inspect_spreadsheet,
     preview_initial_sync,
     process_webhook_changes,
@@ -148,6 +150,19 @@ def live_revision(
         sync_enabled=bool(cfg.GOOGLE_SHEETS_SYNC_ENABLED),
         poll_interval_seconds=max(15, cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS),
     )
+
+
+@router.get("/snapshot", response_model=WorksheetSnapshotOut)
+def get_published_snapshot(
+    source_id: Optional[int] = Query(None),
+    include_cells: bool = Query(False),
+    current: CurrentUserContext = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
+    ),
+    db: Session = Depends(get_db),
+):
+    snap = get_published_worksheet_snapshot(db, source_id=source_id, include_cells=include_cells)
+    return WorksheetSnapshotOut.model_validate(snap)
 
 
 @router.post("/inspect")
@@ -342,6 +357,7 @@ async def apps_script_webhook(
         delivery_id=payload.delivery_id,
         edited_rows=[r.model_dump() for r in payload.edited_rows],
         reconcile_recommended=payload.reconcile_recommended,
+        edited_range=payload.edited_range,
     )
 
 

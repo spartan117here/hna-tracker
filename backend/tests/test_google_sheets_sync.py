@@ -13,11 +13,18 @@ from app.core.config import get_settings
 from app.core.exceptions import BadRequestException
 from app.main import _PostgresSchedulerLeaderLock, _run_reconcile_cycle
 from app.models.customers import Customer, EventAttendance, Invitation
-from app.models.events import Event
+from app.models.events import Event, EventSourceTarget
 from app.models.followups import FollowupType
 from app.models.organization import Branch, Employee, EmployeeBranchHistory
 from app.models.sales import Purchase, PurchaseAttribution
-from app.models.sync import SheetRowState, SheetSyncRowLog, SheetSyncRun, SheetSyncSource
+from app.models.sync import (
+    SheetRowState,
+    SheetSnapshot,
+    SheetSnapshotCell,
+    SheetSyncRowLog,
+    SheetSyncRun,
+    SheetSyncSource,
+)
 from app.schemas.sales import PurchaseCreate
 from app.services.purchase_attribution_service import create_purchase_record
 from app.services.google_sheets_client import GoogleSheetsClient, extract_spreadsheet_id, set_google_sheets_client_override
@@ -67,6 +74,26 @@ class FakeGoogleSheetsClient:
         value_range: Optional[str] = None,
     ) -> List[List[Any]]:
         return self.spreadsheets[spreadsheet_id]["sheets"][worksheet_name]
+
+    def get_sheet_snapshot(
+        self,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        value_range: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        ss = self.spreadsheets[spreadsheet_id]
+        unformatted = self.get_sheet_values(spreadsheet_id, worksheet_name, value_range)
+        formatted = (ss.get("formatted") or {}).get(worksheet_name) or unformatted
+        formulas = (ss.get("formulas") or {}).get(worksheet_name) or []
+        return {
+            "spreadsheet_id": spreadsheet_id,
+            "spreadsheet_title": ss.get("title"),
+            "worksheet_name": worksheet_name,
+            "used_range": f"'{worksheet_name}'!A1:N{len(unformatted)}" if unformatted else None,
+            "unformatted_values": unformatted,
+            "formatted_values": formatted,
+            "formula_values": formulas,
+        }
 
 
 @pytest.fixture()
@@ -1298,6 +1325,325 @@ def test_backend_managed_config_locks_frontend_endpoints_validates_startup_and_p
         select(SheetSyncRowLog).where(SheetSyncRowLog.error_code == "DUPLICATE_IN_SHEET")
     ).scalars().all()
     assert len(dup_logs) == 1
+
+
+def _full_psm_worksheet_grids(
+    section_a_rows: List[List[Any]],
+    section_a_totals_unformatted: Optional[List[Any]] = None,
+    section_a_totals_formulas: Optional[List[Any]] = None,
+    section_b_rows: Optional[List[List[Any]]] = None,
+) -> Dict[str, Any]:
+    """Build realistic PSM HNI Invite Tracker Section A (rows 5-20) + Section B (rows 22-24+) grids."""
+    unformatted: List[List[Any]] = [[] for _ in range(22)]
+    formulas: List[List[Any]] = [[] for _ in range(22)]
+
+    # Row 5 banner & Row 6 Section A headers matching live PSM sheet
+    unformatted[4] = ["", "Invite progress by source"]
+    unformatted[5] = ["", "Source", "Invite target", "Personal Invitation", "Confirmed Cust", "Gold -  Weight", "Diamond - Cts"]
+
+    for idx, sa_row in enumerate(section_a_rows):
+        row_pos = 6 + idx
+        if row_pos >= 21:
+            break
+        unformatted[row_pos] = [""] + sa_row
+
+    if section_a_totals_unformatted is not None:
+        unformatted[19] = [""] + section_a_totals_unformatted
+    if section_a_totals_formulas is not None:
+        formulas[19] = [""] + section_a_totals_formulas
+
+    unformatted[21] = ["", "Customers list"]
+    unformatted.append([
+        None,
+        "Cust ID",
+        "Customers Name",
+        "Mobile number",
+        "Cust Category",
+        "Source",
+        "Cust Invite person",
+        "Gold -  Weight",
+        "Diamond - Cts",
+        "Silver - Weight",
+        "Feb 6th ",
+        "M/A/E (Morning/Afternoon/Evening)",
+        "Feb 7th ",
+        "M/A/E (Morning/Afternoon/Evening)",
+    ])
+    for b_row in section_b_rows or []:
+        unformatted.append([None] + b_row)
+
+    # Include trailing formatting-only blank rows that must NOT bloat snapshot cell rows
+    unformatted.extend([[], [None, None, ""]])
+
+    return {"unformatted": unformatted, "formulas": formulas}
+
+
+def test_full_worksheet_snapshot_d7_formulas_cleared_cells_and_atomic_rollback(
+    client, db_session, sheets_env
+):
+    secret = sheets_env
+    hdrs = auth_headers(client)
+    ops_hdrs = ops_headers(client, secret)
+
+    emp = Employee(
+        employee_code="EMP-SNAP-01",
+        employee_name="Kavitha Ramesh",
+        normalized_name="kavitha ramesh",
+        is_active=True,
+    )
+    chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
+    emp.current_branch_id = chromepet.id
+    db_session.add(emp)
+    db_session.commit()
+
+    ss_id = "1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM"
+    initial_sa = [
+        ["Chromepet", 300, 123, 0, 0, 0],
+        ["Padi", 300, 0, 0, 0, 0],
+        ["Other marketing", 150, 0, 0, 0, 0],
+    ]
+    initial_grids = _full_psm_worksheet_grids(
+        initial_sa,
+        section_a_totals_unformatted=["Total", 750, 123, 0, 0, 0],
+        section_a_totals_formulas=["Total", 750, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"],
+        section_b_rows=[
+            ["SNP-001", "Meenakshi Sundaram", "9840111222", "Existing HNI", "Chromepet", "Kavitha Ramesh", "100", "2.5", "0", "Attended", "M", "", ""],
+        ],
+    )
+    fake = FakeGoogleSheetsClient({
+        ss_id: {
+            "title": "PSM HNI Invite Tracker",
+            "sheets": {"Guest Tracker": initial_grids["unformatted"]},
+            "formulas": {"Guest Tracker": initial_grids["formulas"]},
+        }
+    })
+    set_google_sheets_client_override(fake)
+
+    insp = client.post(
+        "/api/v1/sheets-sync/inspect",
+        headers=ops_hdrs,
+        json={"spreadsheet_id": ss_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"},
+    ).json()
+    src = client.post(
+        "/api/v1/sheets-sync/sources",
+        headers=ops_hdrs,
+        json={
+            "name": "PSM Full Sheet",
+            "spreadsheet_id": ss_id,
+            "worksheet_name": "Guest Tracker",
+            "entity_type": "guest_tracker",
+            "header_row_index": insp["detected_header_row"],
+            "data_start_row": insp["suggested_data_start_row"],
+            "column_mapping": insp["suggested_mapping"],
+            "conflict_policy": "sheet_wins",
+            "deletion_policy": "soft_deactivate",
+        },
+    ).json()
+    source_id = src["id"]
+
+    assert client.post(f"/api/v1/sheets-sync/sources/{source_id}/initial-preview", headers=ops_hdrs).status_code == 200
+    assert client.post(f"/api/v1/sheets-sync/sources/{source_id}/initial-approve", headers=ops_hdrs).status_code == 200
+
+    # 1. Verify initial Section A snapshot D7=123 + Google formula preservation + Dashboard integration
+    snap1 = client.get("/api/v1/sheets-sync/snapshot?include_cells=true", headers=hdrs)
+    assert snap1.status_code == 200, snap1.text
+    s1 = snap1.json()
+    assert s1["has_snapshot"] is True
+    assert s1["revision_number"] == 1
+    assert s1["section_a_present"] is True
+    assert s1["section_a_title"] == "Invite progress by source"
+    assert s1["section_a_rows"][0]["source"] == "Chromepet"
+    assert s1["section_a_rows"][0]["personal_invitation"] == 123
+    assert s1["section_a_rows"][0]["cells"]["personal_invitation"]["coordinate"] == "D7"
+    assert s1["section_a_totals"]["personal_invitation"] == 123
+    assert s1["section_a_totals"]["cells"]["personal_invitation"]["formula"] == "=SUM(D7:D19)"
+    # Formatting-only blank rows at end were trimmed & not saved as phantom cells
+    assert all(c["row_number"] <= 24 for c in s1["cells"])
+
+    dash1 = client.get("/api/v1/reports/dashboard", headers=hdrs).json()
+    assert dash1["section_a_source"] is True
+    assert dash1["kpis"]["total_target"] == 750
+    assert dash1["kpis"]["personal_invitations"] == 123
+    assert dash1["source_progress"][0]["source"] == "Chromepet"
+    assert dash1["source_progress"][0]["personal_invitations"] == 123
+    assert dash1["source_totals"]["personal_invitations"] == 123
+
+    rev1 = client.get("/api/v1/sheets-sync/live-revision", headers=hdrs).json()
+    assert rev1["snapshot_revision"] == 1
+
+    # 2. D7 (123 -> 150) & Target (300 -> 350) Acceptance Test via Section A sheet_edit webhook!
+    d7_grids = _full_psm_worksheet_grids(
+        [
+            ["Chromepet", 350, 150, 12, 550.5, 4.25],
+            ["Padi", 300, 0, 0, 0, 0],
+            ["Other marketing", 150, 0, 0, 0, 0],
+        ],
+        section_a_totals_unformatted=["Total", 800, 150, 12, 550.5, 4.25],
+        section_a_totals_formulas=["Total", 800, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"],
+        section_b_rows=[
+            ["SNP-001", "Meenakshi Sundaram", "9840111222", "Existing HNI", "Chromepet", "Kavitha Ramesh", "100", "2.5", "0", "Attended", "M", "", ""],
+        ],
+    )
+    fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = d7_grids["unformatted"]
+    fake.spreadsheets[ss_id]["formulas"]["Guest Tracker"] = d7_grids["formulas"]
+
+    d7_payload = {
+        "spreadsheet_id": ss_id,
+        "worksheet_name": "Guest Tracker",
+        "trigger_type": "sheet_edit",
+        "delivery_id": "d7-123-to-150",
+        "edited_range": "C7:D7",
+        "edited_rows": [],
+        "reconcile_recommended": True,
+    }
+    raw_d7 = json.dumps(d7_payload).encode("utf-8")
+    sig_d7 = "sha256=" + hmac.new(secret.encode("utf-8"), raw_d7, hashlib.sha256).hexdigest()
+    wh_d7 = client.post(
+        "/api/v1/sheets-sync/webhook",
+        headers={"X-HNA-Webhook-Signature": sig_d7, "Content-Type": "application/json"},
+        content=raw_d7,
+    )
+    assert wh_d7.status_code == 200, wh_d7.text
+    assert wh_d7.json()["snapshot_revision"] == 2
+
+    dash2 = client.get("/api/v1/reports/dashboard", headers=hdrs).json()
+    assert dash2["kpis"]["total_target"] == 800
+    assert dash2["kpis"]["personal_invitations"] == 150
+    assert dash2["kpis"]["confirmed_customers"] == 12
+    assert dash2["kpis"]["gold_weight"] == 550.5
+    assert dash2["kpis"]["diamond_cts"] == 4.25
+    assert dash2["source_progress"][0]["invite_target"] == 350
+    assert dash2["source_progress"][0]["personal_invitations"] == 150
+    assert dash2["source_totals"]["personal_invitations"] == 150
+
+    # Target update synced into EventSourceTarget
+    ev_target = db_session.execute(
+        select(EventSourceTarget).where(EventSourceTarget.source_name == "Chromepet")
+    ).scalar_one()
+    assert ev_target.invite_target == 350
+
+    rev2 = client.get("/api/v1/sheets-sync/live-revision", headers=hdrs).json()
+    assert rev2["snapshot_revision"] == 2
+    assert rev2["revision"] != rev1["revision"]
+
+    # 3. Cleared cell (null -> None, NOT 0!) vs literal 0 + formula #DIV/0! safety
+    cleared_grids = _full_psm_worksheet_grids(
+        [
+            ["Chromepet", 350, "", 0, "#DIV/0!", 4.25],  # D7 cleared, E7 explicit 0, F7 formula error
+            ["Padi", 300, 10, 2, 100, 1.5],
+            ["Pondy", 30, 5, 1, 20, 0],  # Added Section A row!
+        ],
+        section_a_totals_unformatted=["Total", 680, 15, 3, 120, 5.75],
+        section_a_totals_formulas=["Total", 680, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"],
+        section_b_rows=[
+            ["SNP-001", "Meenakshi Sundaram", "", "VIP HNI", "Chromepet", "Kavitha Ramesh", "125", "2.5", "0", "", "", "", ""],
+            ["SNP-002", "Suresh Kumar", "9840999888", "New HNI", "Padi", "Kavitha Ramesh", "50", "1.0", "0", "Attended", "E", "", ""],
+        ],
+    )
+    fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = cleared_grids["unformatted"]
+    fake.spreadsheets[ss_id]["formulas"]["Guest Tracker"] = cleared_grids["formulas"]
+
+    # First verify editing app-only fields (notes / invitation_status) does NOT block future sheet_wins sync
+    cust1 = db_session.execute(select(Customer).where(Customer.external_customer_id == "SNP-001")).scalar_one()
+    inv1 = db_session.execute(select(Invitation).where(Invitation.customer_id == cust1.id)).scalar_one()
+    assert client.patch(f"/api/v1/customers/{cust1.id}", headers=hdrs, json={"notes": "VIP parking requested"}).status_code == 200
+    assert client.patch(f"/api/v1/invitations/{inv1.id}", headers=hdrs, json={"invitation_status": "Confirmed"}).status_code == 200
+    st1 = db_session.execute(
+        select(SheetRowState).where(SheetRowState.sync_source_id == source_id, SheetRowState.business_key == "SNP-001")
+    ).scalar_one()
+    assert st1.manually_protected is False
+
+    rec3 = client.post(
+        "/api/v1/sheets-sync/reconcile-scheduled",
+        headers={"X-HNA-Webhook-Secret": secret},
+        json={},
+    )
+    assert rec3.status_code == 200
+    db_session.expire_all()
+
+    snap3 = client.get("/api/v1/sheets-sync/snapshot", headers=hdrs).json()
+    assert snap3["revision_number"] == 3
+    assert len(snap3["section_a_rows"]) == 3  # Other marketing removed, Pondy added!
+    assert snap3["section_a_rows"][0]["personal_invitation"] is None  # Cleared D7 is null, NOT 0 or stale 150!
+    assert snap3["section_a_rows"][0]["confirmed_customers"] == 0     # Literal 0 stays 0!
+    assert snap3["section_a_rows"][2]["source"] == "Pondy"
+
+    # Section B sheet_wins updated gold_weight, cleared mobile/attendance, preserved app-only notes & status, and added SNP-002!
+    cust1_after = db_session.execute(select(Customer).where(Customer.external_customer_id == "SNP-001")).scalar_one()
+    inv1_after = db_session.execute(select(Invitation).where(Invitation.customer_id == cust1_after.id)).scalar_one()
+    assert cust1_after.gold_weight == Decimal("125.000")
+    assert cust1_after.mobile_number is None  # Cleared mobile under sheet_wins
+    assert cust1_after.notes == "VIP parking requested"
+    assert inv1_after.invitation_status == "Confirmed"
+    assert len(inv1_after.attendance_records) == 0  # Cleared Feb 6th under sheet_wins removed stale attendance!
+    cust2_after = db_session.execute(select(Customer).where(Customer.external_customer_id == "SNP-002")).scalar_one()
+    assert cust2_after.customer_name == "Suresh Kumar"
+
+    # 4. Idle reconcile with unchanged sheet does NOT bump snapshot_revision unnecessarily
+    rec_idle = client.post(
+        "/api/v1/sheets-sync/reconcile-scheduled",
+        headers={"X-HNA-Webhook-Secret": secret},
+        json={},
+    )
+    assert rec_idle.status_code == 200
+    assert client.get("/api/v1/sheets-sync/live-revision", headers=hdrs).json()["snapshot_revision"] == 3
+
+    # 5. Atomic rollback when sync fails after snapshot #3: previously published snapshot #3 stays intact!
+    class _FailingSnapshotClient(FakeGoogleSheetsClient):
+        def get_sheet_values(self, spreadsheet_id: str, worksheet_name: str, value_range=None):
+            raise BadRequestException("Simulated Sheets outage during sync")
+
+    set_google_sheets_client_override(_FailingSnapshotClient(fake.spreadsheets))
+    rec_fail = client.post(
+        "/api/v1/sheets-sync/reconcile-scheduled",
+        headers={"X-HNA-Webhook-Secret": secret},
+        json={},
+    )
+    assert rec_fail.status_code == 200
+    assert rec_fail.json()["results"][0]["status"] == "error"
+
+    snap_after_fail = client.get("/api/v1/sheets-sync/snapshot", headers=hdrs).json()
+    assert snap_after_fail["has_snapshot"] is True
+    assert snap_after_fail["revision_number"] == 3
+    assert snap_after_fail["last_sync_status"] == "error"
+    assert "Simulated Sheets outage" in (snap_after_fail["last_error_message"] or "")
+
+    # 6. Cell pruning keeps at most 5 newest snapshot cell sets when > 5 revisions are published
+    set_google_sheets_client_override(fake)
+    for bump in range(1, 5):
+        next_grids = _full_psm_worksheet_grids(
+            [
+                ["Chromepet", 350, 200 + bump, 5, 100, 4.25],
+                ["Padi", 300, 10, 2, 100, 1.5],
+            ],
+            section_a_totals_unformatted=["Total", 650, 210 + bump, 7, 200, 5.75],
+            section_b_rows=[
+                ["SNP-001", "Meenakshi Sundaram", "", "VIP HNI", "Chromepet", "Kavitha Ramesh", "125", "2.5", "0", "", "", "", ""],
+            ],
+        )
+        fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = next_grids["unformatted"]
+        assert client.post(
+            "/api/v1/sheets-sync/reconcile-scheduled",
+            headers={"X-HNA-Webhook-Secret": secret},
+            json={},
+        ).status_code == 200
+
+    db_session.expire_all()
+    all_snaps = db_session.execute(
+        select(SheetSnapshot).where(SheetSnapshot.sync_source_id == source_id).order_by(SheetSnapshot.revision_number)
+    ).scalars().all()
+    assert len(all_snaps) == 7
+    assert all_snaps[-1].status == "published"
+    assert all_snaps[-2].status == "superseded"
+    # Revision 1 and Revision 2 cells should be pruned (kept latest 5: rev 3..7)
+    rev1_cells = db_session.execute(
+        select(SheetSnapshotCell).where(SheetSnapshotCell.snapshot_id == all_snaps[0].id)
+    ).scalars().all()
+    rev7_cells = db_session.execute(
+        select(SheetSnapshotCell).where(SheetSnapshotCell.snapshot_id == all_snaps[-1].id)
+    ).scalars().all()
+    assert len(rev1_cells) == 0
+    assert len(rev7_cells) > 0
 
 
 

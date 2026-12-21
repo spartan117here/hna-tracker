@@ -66,6 +66,13 @@ class SheetsClientProtocol(Protocol):
         value_range: Optional[str] = None,
     ) -> List[List[Any]]: ...
 
+    def get_sheet_snapshot(
+        self,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        value_range: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+
 
 def _normalize_sa_dict(parsed: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(parsed, dict):
@@ -291,6 +298,53 @@ class GoogleSheetsClient:
 
         resp = self._execute_with_retry(_call, context="worksheet_range", target=target_range)
         return resp.get("values", [])
+
+    def get_sheet_snapshot(
+        self,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        value_range: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetch full used-range worksheet values: UNFORMATTED_VALUE, FORMATTED_VALUE, and FORMULA."""
+        sid = extract_spreadsheet_id(spreadsheet_id)
+        ws = (worksheet_name or "").strip()
+        if not ws:
+            raise BadRequestException("worksheet_name is required")
+        escaped_ws = ws.replace("'", "''")
+        target_range = f"'{escaped_ws}'!{value_range}" if value_range else f"'{escaped_ws}'"
+        service = self._build_service()
+
+        meta = self.get_spreadsheet_metadata(sid)
+        spreadsheet_title = meta.get("title")
+
+        def _fetch_render(render_option: str) -> Dict[str, Any]:
+            def _call():
+                return (
+                    service.spreadsheets()
+                    .values()
+                    .get(spreadsheetId=sid, range=target_range, valueRenderOption=render_option)
+                    .execute()
+                )
+
+            return self._execute_with_retry(
+                _call,
+                context=f"worksheet_snapshot_{render_option.lower()}",
+                target=target_range,
+            )
+
+        unformatted_resp = _fetch_render("UNFORMATTED_VALUE")
+        formatted_resp = _fetch_render("FORMATTED_VALUE")
+        formula_resp = _fetch_render("FORMULA")
+
+        return {
+            "spreadsheet_id": sid,
+            "spreadsheet_title": spreadsheet_title,
+            "worksheet_name": ws,
+            "used_range": unformatted_resp.get("range") or formatted_resp.get("range") or target_range,
+            "unformatted_values": unformatted_resp.get("values", []),
+            "formatted_values": formatted_resp.get("values", []),
+            "formula_values": formula_resp.get("values", []),
+        }
 
 
 _default_sheets_client: Optional[SheetsClientProtocol] = None

@@ -1,7 +1,8 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base, FlexibleJSON, TimestampMixin, utc_now
@@ -43,6 +44,8 @@ class SheetSyncSource(TimestampMixin, Base):
     )
     last_error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     webhook_event_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    current_published_snapshot_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    snapshot_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     created_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -53,6 +56,11 @@ class SheetSyncSource(TimestampMixin, Base):
     )
     row_states: Mapped[list["SheetRowState"]] = relationship(
         back_populates="sync_source", cascade="all, delete-orphan"
+    )
+    snapshots: Mapped[list["SheetSnapshot"]] = relationship(
+        back_populates="sync_source",
+        cascade="all, delete-orphan",
+        order_by="SheetSnapshot.revision_number.desc()",
     )
 
 
@@ -152,3 +160,76 @@ class SheetRowState(Base):
     )
 
     sync_source: Mapped["SheetSyncSource"] = relationship(back_populates="row_states")
+
+
+class SheetSnapshot(Base):
+    """Atomic published full-worksheet snapshot (Section A summary, formulas, and Section B structure)."""
+
+    __tablename__ = "sheet_snapshots"
+    __table_args__ = (
+        UniqueConstraint("sync_source_id", "revision_number", name="uq_sheet_snapshot_source_revision"),
+        Index("ix_sheet_snapshot_source_status", "sync_source_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sync_source_id: Mapped[int] = mapped_column(
+        ForeignKey("sheet_sync_sources.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sync_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sheet_sync_runs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(
+        String(24), default="published", server_default="published", nullable=False, index=True
+    )
+    spreadsheet_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    worksheet_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    used_range: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    row_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    column_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    populated_cell_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    section_a_payload: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    section_b_meta: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, server_default=func.now(), nullable=False, index=True
+    )
+
+    sync_source: Mapped["SheetSyncSource"] = relationship(back_populates="snapshots")
+    cells: Mapped[list["SheetSnapshotCell"]] = relationship(
+        back_populates="snapshot", cascade="all, delete-orphan"
+    )
+
+
+class SheetSnapshotCell(Base):
+    """Normalized coordinate-addressed cell values (evaluated value, display text, and formula) for a snapshot."""
+
+    __tablename__ = "sheet_snapshot_cells"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "row_number", "col_index", name="uq_snapshot_cell_coord"),
+        Index("ix_snapshot_cell_snapshot_section", "snapshot_id", "section"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("sheet_snapshots.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sync_source_id: Mapped[int] = mapped_column(
+        ForeignKey("sheet_sync_sources.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    row_number: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    col_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    col_letter: Mapped[str] = mapped_column(String(8), nullable=False)
+    coordinate: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    section: Mapped[str] = mapped_column(
+        String(24), default="other", server_default="other", nullable=False, index=True
+    )
+    evaluated_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    display_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    numeric_value: Mapped[Decimal | None] = mapped_column(Numeric(16, 4), nullable=True)
+    formula: Mapped[str | None] = mapped_column(Text, nullable=True)
+    value_type: Mapped[str] = mapped_column(
+        String(24), default="text", server_default="text", nullable=False
+    )
+
+    snapshot: Mapped["SheetSnapshot"] = relationship(back_populates="cells")

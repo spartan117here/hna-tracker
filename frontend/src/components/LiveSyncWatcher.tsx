@@ -34,6 +34,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
 
   const activeSources = typeof data?.active_sources_count === "number" ? data.active_sources_count : 0;
   const syncEnabled = Boolean(data?.sync_enabled);
+  const snapshotRev = typeof data?.snapshot_revision === "number" ? data.snapshot_revision : 0;
   const syncErrorMsg = isError
     ? `Sync check failed: ${extractErrorMessage(error)}`
     : data?.last_error_message ||
@@ -47,6 +48,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
     ? lastSyncedDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     : null;
   const lastSyncedFull = lastSyncedDate ? lastSyncedDate.toLocaleString() : "Never synced";
+  const revSuffix = snapshotRev > 0 ? ` · Snap #${snapshotRev}` : "";
 
   const handleManualRefresh = () => {
     invalidateHnaOperationalQueries(qc);
@@ -55,7 +57,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
 
   if (compact) {
     return (
-      <div className="flex items-center gap-1.5" title={syncErrorMsg || `Last synced: ${lastSyncedFull}`}>
+      <div className="flex items-center gap-1.5" title={syncErrorMsg || `Last synced: ${lastSyncedFull}${revSuffix}`}>
         <div
           role="status"
           className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium border ${
@@ -99,7 +101,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
     <div className="flex items-center gap-2.5 text-xs">
       <div
         role="status"
-        title={syncErrorMsg || `Last synced: ${lastSyncedFull}`}
+        title={syncErrorMsg || `Last synced: ${lastSyncedFull}${revSuffix}`}
         className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border font-medium max-w-md ${
           hasError
             ? "border-rose-300 bg-rose-50 text-rose-800"
@@ -119,7 +121,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
           {hasError
             ? syncErrorMsg
             : activeSources > 0 && syncEnabled
-            ? `Auto-Sync Active · ${lastSyncedFull !== "Never synced" ? `Last synced ${lastSyncedFull}` : "Ready"}`
+            ? `Auto-Sync Active${revSuffix} · ${lastSyncedFull !== "Never synced" ? `Last synced ${lastSyncedFull}` : "Ready"}`
             : "Auto-Sync Pending"}
         </span>
       </div>

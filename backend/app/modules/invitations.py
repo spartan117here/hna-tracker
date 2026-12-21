@@ -216,12 +216,16 @@ def update_invitation(
     if current.is_branch_scoped and inv.inviting_branch_id != current.branch_id:
         raise ForbiddenException("Cannot modify an invitation from another branch")
 
+    sheet_fields_edited = False
     for field in ("source", "invitation_status", "is_personal_invitation"):
         val = getattr(payload, field)
         if val is not None:
+            if field != "invitation_status":
+                sheet_fields_edited = True
             setattr(inv, field, val.strip() if isinstance(val, str) else val)
 
     if payload.inviting_employee_id is not None:
+        sheet_fields_edited = True
         emp = db.get(Employee, payload.inviting_employee_id)
         if not emp:
             raise BadRequestException("Selected employee not found")
@@ -240,7 +244,8 @@ def update_invitation(
         entity_id=inv.id,
         details=payload.model_dump(exclude_none=True),
     )
-    mark_entity_manually_protected(db, "guest_tracker", inv.customer_id)
+    if sheet_fields_edited:
+        mark_entity_manually_protected(db, "guest_tracker", inv.customer_id)
     db.commit()
 
     refreshed = (

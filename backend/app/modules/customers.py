@@ -268,9 +268,12 @@ def update_customer(
     if not cust:
         raise NotFoundException("Customer", customer_id)
 
+    sheet_fields_edited = False
     for field in ("customer_name", "mobile_number", "customer_category", "gold_weight", "diamond_cts", "silver_weight", "notes"):
         val = getattr(payload, field)
         if val is not None:
+            if field != "notes":
+                sheet_fields_edited = True
             setattr(cust, field, val.strip() if isinstance(val, str) else val)
 
     log_audit(
@@ -281,6 +284,7 @@ def update_customer(
         entity_type="customer",
         entity_id=cust.id,
     )
-    mark_entity_manually_protected(db, "guest_tracker", cust.id)
+    if sheet_fields_edited:
+        mark_entity_manually_protected(db, "guest_tracker", cust.id)
     db.commit()
     return get_customer(customer_id=customer_id, include_inactive=True, current=current, db=db)

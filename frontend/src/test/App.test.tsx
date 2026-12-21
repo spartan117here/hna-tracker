@@ -633,4 +633,162 @@ describe("HNA Tracker Simplified Frontend & Sheet-Driven Suite", () => {
     expect(await screen.findByText(/Google Sheets API temporarily unreachable/i)).toBeInTheDocument();
     expect(await screen.findByText(/Sync Error/i)).toBeInTheDocument();
   });
+
+  it("renders full-worksheet Section A snapshot, formulas, cleared cells as dash, and updates D7 on live revision change", async () => {
+    let rev = "r10-s1-a1";
+    let d7Val: number | null = 123;
+    let totalPersonal: number | null = 123;
+    let snapError: string | null = null;
+
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      if (url === "/auth/me") return { data: mockUser } as any;
+      if (url === "/sheets-sync/live-revision") {
+        return {
+          data: {
+            revision: rev,
+            snapshot_revision: rev === "r10-s1-a1" ? 1 : 2,
+            active_sources_count: 1,
+            last_synced_at: "2026-12-19T12:00:00Z",
+            last_run_status: "completed",
+            last_sync_status: snapError ? "error" : "synced",
+            last_error_message: snapError,
+            sync_enabled: true,
+            poll_interval_seconds: 30,
+          },
+        } as any;
+      }
+      if (url === "/sheets-sync/snapshot") {
+        return {
+          data: {
+            has_snapshot: true,
+            source_id: 1,
+            snapshot_id: rev === "r10-s1-a1" ? 10 : 11,
+            revision_number: rev === "r10-s1-a1" ? 1 : 2,
+            worksheet_name: "Guest Tracker",
+            used_range: "'Guest Tracker'!A1:N24",
+            row_count: 24,
+            column_count: 14,
+            populated_cell_count: 60,
+            last_sync_status: snapError ? "error" : "synced",
+            last_error_message: snapError,
+            section_a_present: true,
+            section_a_title: "Invite progress by source",
+            section_a_header_row: 6,
+            section_a_columns: [],
+            section_a_rows: [
+              {
+                row_number: 7,
+                source: "Chromepet",
+                canonical_source: "Chromepet",
+                is_total_row: false,
+                invite_target: 300,
+                personal_invitation: d7Val,
+                confirmed_customers: 0,
+                gold_weight: 0,
+                diamond_cts: 0,
+                cells: {
+                  personal_invitation: {
+                    coordinate: "D7",
+                    value: d7Val,
+                    display_value: d7Val !== null ? String(d7Val) : null,
+                    formula: null,
+                    value_type: d7Val !== null ? "number" : "blank",
+                  },
+                },
+              },
+              {
+                row_number: 8,
+                source: "Padi",
+                canonical_source: "Padi",
+                is_total_row: false,
+                invite_target: 300,
+                personal_invitation: null, // Cleared cell must render "—" and NEVER fake "0"
+                confirmed_customers: 0,
+                gold_weight: null,
+                diamond_cts: 0,
+                cells: {},
+              },
+            ],
+            section_a_totals: {
+              row_number: 20,
+              source: "Total",
+              canonical_source: "Total",
+              is_total_row: true,
+              invite_target: 600,
+              personal_invitation: totalPersonal,
+              confirmed_customers: 0,
+              gold_weight: 0,
+              diamond_cts: 0,
+              cells: {
+                personal_invitation: {
+                  coordinate: "D20",
+                  value: totalPersonal,
+                  display_value: totalPersonal !== null ? String(totalPersonal) : null,
+                  formula: "=SUM(D7:D19)",
+                  value_type: "formula",
+                },
+              },
+            },
+            section_b_meta: {},
+          },
+        } as any;
+      }
+      if (url.startsWith("/reports/dashboard")) {
+        return {
+          data: {
+            event: null,
+            kpis: {
+              total_target: 600,
+              total_customers: 0,
+              total_employees: 5,
+              total_invited: 0,
+              personal_invitations: totalPersonal,
+              confirmed_customers: 0,
+              pending_responses: 0,
+              followups_completed: 0,
+              unmatched_inviters: 0,
+              attendance_total_unique: 0,
+              day1_attended: 0,
+              day2_attended: 0,
+              gold_weight: 0,
+              diamond_cts: 0,
+              silver_weight: 0,
+              purchase_count: 0,
+              eligible_purchase_count: 0,
+              eligible_purchase_amount: 0,
+              cross_branch_purchase_count: 0,
+              incentive_policy_enabled: false,
+              incentive_records_count: 0,
+              incentive_total_calculated: null,
+            },
+            section_a_source: true,
+            source_progress: [],
+            branch_progress: [],
+            employee_performance: [],
+          },
+        } as any;
+      }
+      return { data: [] } as any;
+    });
+
+    localStorage.setItem("hna_access_token", "mock-jwt-token");
+    localStorage.setItem("hna_user", JSON.stringify(mockUser));
+
+    renderApp("/");
+    expect(await screen.findByText(/Live Section A snapshot from Guest Tracker · Revision #1/i)).toBeInTheDocument();
+    expect(screen.getAllByText("123").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/Sheet Invited: 123/i)).toBeInTheDocument();
+    expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(1); // Cleared Padi cell
+    expect(screen.getByTitle(/Google Sheet D20 formula: =SUM\(D7:D19\)/i)).toBeInTheDocument();
+
+    // Simulate D7 updated 123 -> 150 in Google Sheets and refresh via LiveSyncWatcher
+    rev = "r11-s2-a2";
+    d7Val = 150;
+    totalPersonal = 150;
+    fireEvent.click(screen.getAllByRole("button", { name: /Refresh synchronized data/i })[0]);
+
+    expect(await screen.findByText(/Live Section A snapshot from Guest Tracker · Revision #2/i)).toBeInTheDocument();
+    expect((await screen.findAllByText("150")).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/Sheet Invited: 150/i)).toBeInTheDocument();
+  });
 });

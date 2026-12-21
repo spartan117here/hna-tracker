@@ -2,22 +2,29 @@ import hashlib
 import json
 import re
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
 from app.models.customers import Customer, EventAttendance, Invitation
-from app.models.events import Event
+from app.models.events import Event, EventSourceTarget
 from app.models.followups import Followup, FollowupType
 from app.models.organization import Branch, Employee, EmployeeBranchHistory
 from app.models.sales import Purchase
-from app.models.sync import SheetRowState, SheetSyncRowLog, SheetSyncRun, SheetSyncSource
+from app.models.sync import (
+    SheetRowState,
+    SheetSnapshot,
+    SheetSnapshotCell,
+    SheetSyncRowLog,
+    SheetSyncRun,
+    SheetSyncSource,
+)
 from app.models.system import AuditLog
 from app.schemas.sales import PurchaseCreate
 from app.services.audit_service import log_audit
@@ -607,16 +614,20 @@ def _resolve_target_event_id(db: Session, source: SheetSyncSource) -> int:
     return ev.id
 
 
-def _load_full_sheet_rows(
+def _extract_section_b_rows_from_values(
     source: SheetSyncSource,
-    client: SheetsClientProtocol,
+    values: List[List[Any]],
 ) -> Tuple[List[Dict[str, str]], List[Tuple[int, Dict[str, Any]]]]:
-    values = client.get_sheet_values(source.spreadsheet_id, source.worksheet_name)
     cols = _extract_sheet_columns(values, source.header_row_index)
     if not cols and source.header_row_index <= len(values):
         header_row = values[source.header_row_index - 1]
         cols = [
-            {"column_letter": _col_letter(i), "column_index": i, "header": str(v).strip(), "key": f"{_col_letter(i)}::{str(v).strip()}"}
+            {
+                "column_letter": _col_letter(i),
+                "column_index": i,
+                "header": str(v).strip(),
+                "key": f"{_col_letter(i)}::{str(v).strip()}",
+            }
             for i, v in enumerate(header_row, start=1)
             if _normalize_cell_str(v)
         ]
@@ -627,6 +638,603 @@ def _load_full_sheet_rows(
         if any(_normalize_cell_str(v) is not None for v in rdict.values()):
             rows.append((r_idx, rdict))
     return cols, rows
+
+
+def _fetch_snapshot_bundle(
+    source: SheetSyncSource,
+    client: SheetsClientProtocol,
+) -> Dict[str, Any]:
+    """Fetch complete used worksheet snapshot (UNFORMATTED_VALUE, FORMATTED_VALUE, FORMULA)."""
+    if hasattr(client, "get_sheet_snapshot"):
+        bundle = client.get_sheet_snapshot(source.spreadsheet_id, source.worksheet_name)
+        return {
+            "spreadsheet_id": bundle.get("spreadsheet_id") or source.spreadsheet_id,
+            "spreadsheet_title": bundle.get("spreadsheet_title"),
+            "worksheet_name": bundle.get("worksheet_name") or source.worksheet_name,
+            "used_range": bundle.get("used_range"),
+            "unformatted_values": bundle.get("unformatted_values") or [],
+            "formatted_values": bundle.get("formatted_values") or bundle.get("unformatted_values") or [],
+            "formula_values": bundle.get("formula_values") or [],
+        }
+
+    values = client.get_sheet_values(source.spreadsheet_id, source.worksheet_name)
+    title = None
+    try:
+        meta = client.get_spreadsheet_metadata(source.spreadsheet_id)
+        title = meta.get("title")
+    except Exception:
+        title = None
+    return {
+        "spreadsheet_id": source.spreadsheet_id,
+        "spreadsheet_title": title,
+        "worksheet_name": source.worksheet_name,
+        "used_range": None,
+        "unformatted_values": values,
+        "formatted_values": values,
+        "formula_values": [],
+    }
+
+
+def _load_full_sheet_rows(
+    source: SheetSyncSource,
+    client: SheetsClientProtocol,
+) -> Tuple[List[Dict[str, str]], List[Tuple[int, Dict[str, Any]]]]:
+    values = client.get_sheet_values(source.spreadsheet_id, source.worksheet_name)
+    return _extract_section_b_rows_from_values(source, values)
+
+
+_DECIMAL_TEXT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_SHEET_ERROR_PREFIXES = ("#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#ERROR!")
+
+
+def _parse_decimal_or_none(raw_val: Any) -> Optional[Decimal]:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, Decimal):
+        return raw_val if raw_val.is_finite() else None
+    if isinstance(raw_val, (int, float)):
+        try:
+            d = Decimal(str(raw_val))
+            return d if d.is_finite() else None
+        except (InvalidOperation, ValueError):
+            return None
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s or any(s.upper().startswith(err) for err in _SHEET_ERROR_PREFIXES):
+            return None
+        cleaned = s.replace(",", "").replace("₹", "").strip()
+        if not _DECIMAL_TEXT_RE.match(cleaned):
+            return None
+        try:
+            d = Decimal(cleaned)
+            return d if d.is_finite() else None
+        except (InvalidOperation, ValueError):
+            return None
+    return None
+
+
+def _decimal_to_json_number(d: Decimal) -> int | float:
+    if d == d.to_integral_value():
+        return int(d)
+    return float(d)
+
+
+def _cell_is_present(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return val.strip() != ""
+    return True
+
+
+def _extract_cell_descriptor(
+    u_val: Any,
+    f_val: Any,
+    fm_val: Any,
+    *,
+    expect_numeric: bool = False,
+) -> Dict[str, Any]:
+    """Normalize UNFORMATTED_VALUE + FORMATTED_VALUE + FORMULA while distinguishing cleared vs explicit 0."""
+    formula_str = fm_val.strip() if isinstance(fm_val, str) and fm_val.strip().startswith("=") else None
+    u_present = _cell_is_present(u_val)
+    f_present = _cell_is_present(f_val)
+
+    if not u_present and not f_present:
+        return {
+            "is_empty": formula_str is None,
+            "value": None,
+            "evaluated_value": None,
+            "display_value": None,
+            "numeric_value": None,
+            "formula": formula_str,
+            "value_type": "formula" if formula_str else "blank",
+        }
+
+    raw_str = str(u_val).strip() if u_present else str(f_val).strip()
+    if any(raw_str.upper().startswith(err) for err in _SHEET_ERROR_PREFIXES):
+        disp = str(f_val).strip() if f_present else raw_str
+        return {
+            "is_empty": False,
+            "value": raw_str,
+            "evaluated_value": raw_str,
+            "display_value": disp,
+            "numeric_value": None,
+            "formula": formula_str,
+            "value_type": "error",
+        }
+
+    if isinstance(u_val, bool):
+        disp = str(f_val).strip() if f_present else ("TRUE" if u_val else "FALSE")
+        return {
+            "is_empty": False,
+            "value": u_val,
+            "evaluated_value": "true" if u_val else "false",
+            "display_value": disp,
+            "numeric_value": None,
+            "formula": formula_str,
+            "value_type": "formula" if formula_str else "boolean",
+        }
+
+    num_dec: Optional[Decimal] = None
+    if isinstance(u_val, (int, float, Decimal)) and not isinstance(u_val, bool):
+        num_dec = _parse_decimal_or_none(u_val)
+    elif expect_numeric:
+        num_dec = _parse_decimal_or_none(u_val if u_present else f_val)
+
+    if num_dec is not None:
+        json_num = _decimal_to_json_number(num_dec)
+        disp = str(f_val).strip() if f_present else str(json_num)
+        return {
+            "is_empty": False,
+            "value": json_num,
+            "evaluated_value": str(json_num),
+            "display_value": disp,
+            "numeric_value": num_dec,
+            "formula": formula_str,
+            "value_type": "formula" if formula_str else "number",
+        }
+
+    text_val = raw_str
+    disp = str(f_val).strip() if f_present else text_val
+    return {
+        "is_empty": False,
+        "value": text_val,
+        "evaluated_value": text_val,
+        "display_value": disp,
+        "numeric_value": None,
+        "formula": formula_str,
+        "value_type": "formula" if formula_str else "text",
+    }
+
+
+def _classify_section_a_header(header_text: str, col_idx: int) -> str:
+    norm = re.sub(r"\s+", " ", header_text.strip().lower())
+    if norm in {"source", "branch", "source / branch"}:
+        return "source"
+    if "target" in norm:
+        return "invite_target"
+    if "personal" in norm:
+        return "personal_invitation"
+    if "confirmed" in norm:
+        return "confirmed_customers"
+    if "gold" in norm:
+        return "gold_weight"
+    if "diamond" in norm:
+        return "diamond_cts"
+    slug = re.sub(r"[^a-z0-9]+", "_", norm).strip("_")
+    return slug or f"col_{col_idx}"
+
+
+def _grid_val(grid: List[List[Any]], r_idx_0: int, c_idx_0: int) -> Any:
+    if r_idx_0 < 0 or r_idx_0 >= len(grid):
+        return None
+    row = grid[r_idx_0]
+    if c_idx_0 < 0 or c_idx_0 >= len(row):
+        return None
+    return row[c_idx_0]
+
+
+def _parse_section_a_from_grids(
+    unformatted_values: List[List[Any]],
+    formatted_values: List[List[Any]],
+    formula_values: List[List[Any]],
+    header_row_index: int,
+) -> Dict[str, Any]:
+    """Dynamically detect and extract Section A summary block (Invite progress by source) above Section B."""
+    upper_limit = min(max(1, header_row_index - 1), max(len(unformatted_values), len(formatted_values)))
+    detected_header_row: Optional[int] = None
+    columns: List[Dict[str, Any]] = []
+
+    for r_num in range(1, upper_limit + 1):
+        u_row = unformatted_values[r_num - 1] if r_num - 1 < len(unformatted_values) else []
+        f_row = formatted_values[r_num - 1] if r_num - 1 < len(formatted_values) else []
+        width = max(len(u_row), len(f_row))
+        non_empty: List[Tuple[int, str]] = []
+        for c_num in range(1, width + 1):
+            raw = _grid_val(formatted_values, r_num - 1, c_num - 1)
+            if not _cell_is_present(raw):
+                raw = _grid_val(unformatted_values, r_num - 1, c_num - 1)
+            text = _normalize_cell_str(raw)
+            if text:
+                non_empty.append((c_num, text))
+        if len(non_empty) < 2:
+            continue
+        labels_lower = [re.sub(r"\s+", " ", txt.lower()) for _, txt in non_empty]
+        has_source = any(lbl in {"source", "branch", "source / branch"} for lbl in labels_lower)
+        has_metric = any(
+            any(k in lbl for k in ("target", "personal", "confirmed", "gold", "diamond"))
+            for lbl in labels_lower
+        )
+        if has_source and has_metric:
+            detected_header_row = r_num
+            used_keys: set[str] = set()
+            for c_num, label in non_empty:
+                key = _classify_section_a_header(label, c_num)
+                if key in used_keys:
+                    key = f"{key}_{c_num}"
+                used_keys.add(key)
+                columns.append(
+                    {
+                        "key": key,
+                        "label": re.sub(r"\s+", " ", label).strip(),
+                        "col_index": c_num,
+                        "col_letter": _col_letter(c_num),
+                    }
+                )
+            break
+
+    if not detected_header_row or not columns:
+        return {
+            "present": False,
+            "title": None,
+            "header_row": None,
+            "end_row": None,
+            "columns": [],
+            "rows": [],
+            "totals": None,
+        }
+
+    title: Optional[str] = None
+    for t_row in range(max(1, detected_header_row - 3), detected_header_row):
+        row_vals = formatted_values[t_row - 1] if t_row - 1 < len(formatted_values) else []
+        for raw in row_vals:
+            txt = _normalize_cell_str(raw)
+            if txt:
+                title = txt
+                break
+        if title:
+            break
+
+    rows_out: List[Dict[str, Any]] = []
+    totals_out: Optional[Dict[str, Any]] = None
+    end_row = detected_header_row
+
+    for r_num in range(detected_header_row + 1, upper_limit + 1):
+        # Stop if Section B title banner appears before header_row_index
+        row_texts = [
+            _normalize_cell_str(_grid_val(formatted_values, r_num - 1, c - 1))
+            or _normalize_cell_str(_grid_val(unformatted_values, r_num - 1, c - 1))
+            for c in range(1, max([col["col_index"] for col in columns]) + 1)
+        ]
+        if any(t and re.sub(r"\s+", " ", t.lower()) in {"customers list", "customer list"} for t in row_texts):
+            break
+
+        cells_by_key: Dict[str, Dict[str, Any]] = {}
+        any_non_blank = False
+        for col in columns:
+            c_idx_0 = col["col_index"] - 1
+            u_val = _grid_val(unformatted_values, r_num - 1, c_idx_0)
+            f_val = _grid_val(formatted_values, r_num - 1, c_idx_0)
+            fm_val = _grid_val(formula_values, r_num - 1, c_idx_0)
+            desc = _extract_cell_descriptor(
+                u_val,
+                f_val,
+                fm_val,
+                expect_numeric=(col["key"] != "source"),
+            )
+            if not desc["is_empty"]:
+                any_non_blank = True
+            cells_by_key[col["key"]] = {
+                "coordinate": f"{col['col_letter']}{r_num}",
+                "value": desc["value"],
+                "display_value": desc["display_value"],
+                "formula": desc["formula"],
+                "value_type": desc["value_type"],
+            }
+
+        if not any_non_blank:
+            if totals_out is not None:
+                break
+            continue
+
+        src_cell = cells_by_key.get("source") or {}
+        source_label = _normalize_cell_str(src_cell.get("value"))
+        if not source_label:
+            # Skip label-less orphan blank divider rows unless there are numeric metrics
+            continue
+
+        is_total = re.sub(r"\s+", " ", source_label.lower()) in {"total", "grand total"}
+        row_obj: Dict[str, Any] = {
+            "row_number": r_num,
+            "source": source_label,
+            "canonical_source": "Total" if is_total else _normalize_source(source_label),
+            "is_total_row": is_total,
+            "invite_target": (cells_by_key.get("invite_target") or {}).get("value"),
+            "personal_invitation": (cells_by_key.get("personal_invitation") or {}).get("value"),
+            "confirmed_customers": (cells_by_key.get("confirmed_customers") or {}).get("value"),
+            "gold_weight": (cells_by_key.get("gold_weight") or {}).get("value"),
+            "diamond_cts": (cells_by_key.get("diamond_cts") or {}).get("value"),
+            "cells": cells_by_key,
+        }
+        end_row = r_num
+        if is_total:
+            totals_out = row_obj
+        else:
+            rows_out.append(row_obj)
+
+    return {
+        "present": True,
+        "title": title,
+        "header_row": detected_header_row,
+        "end_row": end_row,
+        "columns": columns,
+        "rows": rows_out,
+        "totals": totals_out,
+    }
+
+
+def _build_full_snapshot_artifacts(
+    source: SheetSyncSource,
+    snapshot_bundle: Dict[str, Any],
+) -> Dict[str, Any]:
+    unformatted_values: List[List[Any]] = snapshot_bundle.get("unformatted_values") or []
+    formatted_values: List[List[Any]] = snapshot_bundle.get("formatted_values") or unformatted_values
+    formula_values: List[List[Any]] = snapshot_bundle.get("formula_values") or []
+
+    # Trim trailing completely empty rows and columns so formatting-only areas are never imported
+    max_raw_rows = max(len(unformatted_values), len(formatted_values), len(formula_values))
+    max_used_row = 0
+    max_used_col = 0
+    for r_num in range(1, max_raw_rows + 1):
+        u_row = unformatted_values[r_num - 1] if r_num - 1 < len(unformatted_values) else []
+        f_row = formatted_values[r_num - 1] if r_num - 1 < len(formatted_values) else []
+        fm_row = formula_values[r_num - 1] if r_num - 1 < len(formula_values) else []
+        row_width = max(len(u_row), len(f_row), len(fm_row))
+        for c_num in range(1, row_width + 1):
+            u_val = u_row[c_num - 1] if c_num - 1 < len(u_row) else None
+            f_val = f_row[c_num - 1] if c_num - 1 < len(f_row) else None
+            fm_val = fm_row[c_num - 1] if c_num - 1 < len(fm_row) else None
+            if _cell_is_present(u_val) or _cell_is_present(f_val) or _cell_is_present(fm_val):
+                max_used_row = max(max_used_row, r_num)
+                max_used_col = max(max_used_col, c_num)
+
+    section_a_payload = _parse_section_a_from_grids(
+        unformatted_values,
+        formatted_values,
+        formula_values,
+        source.header_row_index,
+    )
+    sa_rows_set: set[int] = set()
+    if section_a_payload.get("present"):
+        sa_start = max(1, int(section_a_payload["header_row"]) - 3)
+        sa_end = int(section_a_payload.get("end_row") or section_a_payload["header_row"])
+        sa_rows_set = set(range(sa_start, sa_end + 1))
+
+    cols_b, rows_b = _extract_section_b_rows_from_values(source, unformatted_values)
+    section_b_meta = {
+        "header_row": source.header_row_index,
+        "data_start_row": source.data_start_row,
+        "columns": cols_b,
+        "non_empty_row_count": len(rows_b),
+    }
+
+    cells_data: List[Dict[str, Any]] = []
+    hash_rows: List[Tuple[int, int, Optional[str], Optional[str], Optional[str], str]] = []
+    for r_num in range(1, max_used_row + 1):
+        section_name = (
+            "section_a"
+            if r_num in sa_rows_set
+            else (
+                "section_b_header"
+                if r_num == source.header_row_index
+                else ("section_b_data" if r_num >= source.data_start_row else "other")
+            )
+        )
+        for c_num in range(1, max_used_col + 1):
+            u_val = _grid_val(unformatted_values, r_num - 1, c_num - 1)
+            f_val = _grid_val(formatted_values, r_num - 1, c_num - 1)
+            fm_val = _grid_val(formula_values, r_num - 1, c_num - 1)
+            desc = _extract_cell_descriptor(u_val, f_val, fm_val, expect_numeric=False)
+            if desc["is_empty"]:
+                continue
+            col_ltr = _col_letter(c_num)
+            coord = f"{col_ltr}{r_num}"
+            cells_data.append(
+                {
+                    "row_number": r_num,
+                    "col_index": c_num,
+                    "col_letter": col_ltr,
+                    "coordinate": coord,
+                    "section": section_name,
+                    "evaluated_value": desc["evaluated_value"],
+                    "display_value": desc["display_value"],
+                    "numeric_value": desc["numeric_value"],
+                    "formula": desc["formula"],
+                    "value_type": desc["value_type"],
+                }
+            )
+            hash_rows.append(
+                (r_num, c_num, desc["evaluated_value"], desc["display_value"], desc["formula"], desc["value_type"])
+            )
+
+    used_range = snapshot_bundle.get("used_range")
+    if not used_range and max_used_row > 0 and max_used_col > 0:
+        used_range = f"'{source.worksheet_name}'!A1:{_col_letter(max_used_col)}{max_used_row}"
+
+    digest_payload = {
+        "row_count": max_used_row,
+        "column_count": max_used_col,
+        "section_a": section_a_payload,
+        "section_b_meta": section_b_meta,
+        "cells": hash_rows,
+    }
+    content_hash = hashlib.sha256(
+        json.dumps(digest_payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "spreadsheet_title": snapshot_bundle.get("spreadsheet_title"),
+        "worksheet_name": source.worksheet_name,
+        "used_range": used_range,
+        "row_count": max_used_row,
+        "column_count": max_used_col,
+        "populated_cell_count": len(cells_data),
+        "content_hash": content_hash,
+        "section_a_payload": section_a_payload,
+        "section_b_meta": section_b_meta,
+        "cells_data": cells_data,
+    }
+
+
+def _sync_section_a_targets_to_event(
+    db: Session,
+    *,
+    event_id: Optional[int],
+    section_a_payload: Dict[str, Any],
+) -> None:
+    if not event_id or not section_a_payload.get("present"):
+        return
+    existing_targets = {
+        t.source_name: t
+        for t in db.execute(select(EventSourceTarget).where(EventSourceTarget.event_id == event_id)).scalars().all()
+    }
+    for row in section_a_payload.get("rows") or []:
+        canon = row.get("canonical_source") or row.get("source")
+        raw_target = row.get("invite_target")
+        if not canon or raw_target is None:
+            continue
+        target_dec = _parse_decimal_or_none(raw_target)
+        if target_dec is None or target_dec < 0:
+            continue
+        target_int = int(target_dec)
+        rec = existing_targets.get(canon)
+        if rec is None:
+            rec = EventSourceTarget(event_id=event_id, source_name=canon, invite_target=target_int)
+            db.add(rec)
+            existing_targets[canon] = rec
+        elif rec.invite_target != target_int:
+            rec.invite_target = target_int
+
+
+def _persist_full_worksheet_snapshot(
+    db: Session,
+    *,
+    source: SheetSyncSource,
+    run: SheetSyncRun,
+    event_id: Optional[int],
+    snapshot_bundle: Dict[str, Any],
+    now_ts: datetime,
+) -> Dict[str, Any]:
+    artifacts = _build_full_snapshot_artifacts(source, snapshot_bundle)
+    current_snap = (
+        db.get(SheetSnapshot, source.current_published_snapshot_id)
+        if source.current_published_snapshot_id
+        else None
+    )
+    if (
+        current_snap is not None
+        and current_snap.status == "published"
+        and current_snap.content_hash == artifacts["content_hash"]
+    ):
+        _sync_section_a_targets_to_event(
+            db, event_id=event_id, section_a_payload=artifacts["section_a_payload"]
+        )
+        return {
+            "snapshot_id": current_snap.id,
+            "snapshot_revision": current_snap.revision_number,
+            "snapshot_changed": False,
+            "populated_cell_count": artifacts["populated_cell_count"],
+        }
+
+    # Always derive next revision cleanly beyond any persisted revision rows for this source
+    max_rev = db.execute(
+        select(func.coalesce(func.max(SheetSnapshot.revision_number), 0)).where(
+            SheetSnapshot.sync_source_id == source.id
+        )
+    ).scalar_one()
+    next_rev = max(int(source.snapshot_revision or 0), int(max_rev or 0)) + 1
+
+    prev_published = db.execute(
+        select(SheetSnapshot).where(
+            SheetSnapshot.sync_source_id == source.id,
+            SheetSnapshot.status == "published",
+        )
+    ).scalars().all()
+    for prev in prev_published:
+        prev.status = "superseded"
+
+    snapshot = SheetSnapshot(
+        sync_source_id=source.id,
+        sync_run_id=run.id,
+        revision_number=next_rev,
+        status="published",
+        spreadsheet_title=artifacts["spreadsheet_title"],
+        worksheet_name=artifacts["worksheet_name"],
+        used_range=artifacts["used_range"],
+        row_count=artifacts["row_count"],
+        column_count=artifacts["column_count"],
+        populated_cell_count=artifacts["populated_cell_count"],
+        content_hash=artifacts["content_hash"],
+        section_a_payload=artifacts["section_a_payload"],
+        section_b_meta=artifacts["section_b_meta"],
+        captured_at=now_ts,
+    )
+    db.add(snapshot)
+    db.flush()
+
+    if artifacts["cells_data"]:
+        db.add_all(
+            [
+                SheetSnapshotCell(
+                    snapshot_id=snapshot.id,
+                    sync_source_id=source.id,
+                    **cell,
+                )
+                for cell in artifacts["cells_data"]
+            ]
+        )
+        db.flush()
+
+    source.current_published_snapshot_id = snapshot.id
+    source.snapshot_revision = next_rev
+
+    _sync_section_a_targets_to_event(
+        db, event_id=event_id, section_a_payload=artifacts["section_a_payload"]
+    )
+
+    # Prune superseded cell rows older than the latest 5 snapshots while keeping snapshot header history
+    recent_snapshot_ids = list(
+        db.execute(
+            select(SheetSnapshot.id)
+            .where(SheetSnapshot.sync_source_id == source.id)
+            .order_by(SheetSnapshot.revision_number.desc())
+            .limit(5)
+        ).scalars().all()
+    )
+    if recent_snapshot_ids:
+        db.execute(
+            delete(SheetSnapshotCell).where(
+                SheetSnapshotCell.sync_source_id == source.id,
+                SheetSnapshotCell.snapshot_id.notin_(recent_snapshot_ids),
+            )
+        )
+
+    return {
+        "snapshot_id": snapshot.id,
+        "snapshot_revision": next_rev,
+        "snapshot_changed": True,
+        "populated_cell_count": artifacts["populated_cell_count"],
+    }
 
 
 def _entity_db_count(db: Session, source: SheetSyncSource) -> int:
@@ -779,10 +1387,14 @@ def _apply_guest_tracker_row(
     normalized: Dict[str, Any],
     existing_state: Optional[SheetRowState],
     now_ts: datetime,
+    clear_missing_fields: bool = False,
 ) -> Tuple[str, int, Optional[str]]:
     ext_cid = normalized["external_customer_id"]
     cust = db.execute(select(Customer).where(Customer.external_customer_id == ext_cid)).scalar_one_or_none()
     is_new_cust = cust is None
+    sheet_wins = source.conflict_policy == "sheet_wins"
+    mapping = source.column_mapping or {}
+
     if cust is None:
         cust = Customer(
             external_customer_id=ext_cid,
@@ -799,20 +1411,31 @@ def _apply_guest_tracker_row(
         db.add(cust)
         db.flush()
     else:
-        if existing_state and existing_state.manually_protected and source.conflict_policy == "preserve_manual":
+        if existing_state and existing_state.manually_protected and not sheet_wins:
             return "conflict_skipped", cust.id, "Preserved manual DB edits per conflict_policy=preserve_manual"
         cust.customer_name = normalized["customer_name"]
         if normalized["mobile_number"]:
             cust.mobile_number = normalized["mobile_number"]
+        elif clear_missing_fields and sheet_wins and mapping.get("mobile_number"):
+            cust.mobile_number = None
         if normalized["customer_category"]:
             cust.customer_category = normalized["customer_category"]
+        elif clear_missing_fields and sheet_wins and mapping.get("customer_category"):
+            cust.customer_category = None
         # Prevent blank sheet cells from wiping valid existing weights unless a numeric value was entered
+        # or sheet_wins explicitly clears a mapped column on full reconciliation
         if normalized.get("gold_weight_provided", True):
             cust.gold_weight = Decimal(normalized["gold_weight"])
+        elif clear_missing_fields and sheet_wins and mapping.get("gold_weight"):
+            cust.gold_weight = Decimal("0.000")
         if normalized.get("diamond_cts_provided", True):
             cust.diamond_cts = Decimal(normalized["diamond_cts"])
+        elif clear_missing_fields and sheet_wins and mapping.get("diamond_cts"):
+            cust.diamond_cts = Decimal("0.000")
         if normalized.get("silver_weight_provided", True):
             cust.silver_weight = Decimal(normalized["silver_weight"])
+        elif clear_missing_fields and sheet_wins and mapping.get("silver_weight"):
+            cust.silver_weight = Decimal("0.000")
         cust.is_active = True
         cust.sheet_sync_status = "active"
         cust.last_synced_at = now_ts
@@ -846,13 +1469,32 @@ def _apply_guest_tracker_row(
         inv.last_synced_at = now_ts
         if normalized.get("invitation_status") and normalized["invitation_status"] != "No response":
             inv.invitation_status = normalized["invitation_status"]
-        # CRITICAL BUSINESS RULE: Never overwrite existing attributed inviting_employee_id or historical inviting_branch_id!
-        if inv.inviting_employee_id is None and matched_emp is not None:
-            inv.inviting_employee_id = matched_emp.id
-            inv.inviting_branch_id = matched_emp.current_branch_id
-            inv.match_status = "matched"
-        if not inv.original_inviter_name and normalized.get("original_inviter_name"):
-            inv.original_inviter_name = normalized["original_inviter_name"]
+        if sheet_wins:
+            incoming_inviter = normalized.get("original_inviter_name")
+            if incoming_inviter != inv.original_inviter_name:
+                if incoming_inviter:
+                    inv.original_inviter_name = incoming_inviter
+                    inv.match_status = match_res.status
+                    if matched_emp is not None:
+                        inv.inviting_employee_id = matched_emp.id
+                        inv.inviting_branch_id = matched_emp.current_branch_id
+                elif clear_missing_fields and mapping.get("inviter_name"):
+                    inv.original_inviter_name = None
+                    inv.inviting_employee_id = None
+                    inv.inviting_branch_id = None
+                    inv.match_status = "unmatched"
+            elif inv.inviting_employee_id is None and matched_emp is not None:
+                inv.inviting_employee_id = matched_emp.id
+                inv.inviting_branch_id = matched_emp.current_branch_id
+                inv.match_status = "matched"
+        else:
+            # CRITICAL BUSINESS RULE: Under preserve_manual never overwrite existing attributed inviting_employee_id!
+            if inv.inviting_employee_id is None and matched_emp is not None:
+                inv.inviting_employee_id = matched_emp.id
+                inv.inviting_branch_id = matched_emp.current_branch_id
+                inv.match_status = "matched"
+            if not inv.original_inviter_name and normalized.get("original_inviter_name"):
+                inv.original_inviter_name = normalized["original_inviter_name"]
 
     event = db.get(Event, event_id)
     d1 = event.start_date if event and event.start_date else date(2027, 2, 6)
@@ -863,10 +1505,10 @@ def _apply_guest_tracker_row(
     ]:
         att_status = normalized.get(att_key)
         slot_val = normalized.get(slot_key)
+        att_rec = db.execute(
+            select(EventAttendance).where(EventAttendance.invitation_id == inv.id, EventAttendance.event_date == ev_date)
+        ).scalar_one_or_none()
         if att_status:
-            att_rec = db.execute(
-                select(EventAttendance).where(EventAttendance.invitation_id == inv.id, EventAttendance.event_date == ev_date)
-            ).scalar_one_or_none()
             if att_rec is None:
                 db.add(
                     EventAttendance(
@@ -880,6 +1522,10 @@ def _apply_guest_tracker_row(
                 att_rec.attendance_status = att_status
                 if slot_val is not None:
                     att_rec.time_slot = slot_val
+                elif clear_missing_fields and sheet_wins and mapping.get(slot_key):
+                    att_rec.time_slot = None
+        elif clear_missing_fields and sheet_wins and att_rec is not None and mapping.get(att_key):
+            db.delete(att_rec)
 
     return ("inserted" if is_new_cust else "updated"), cust.id, None
 
@@ -1178,6 +1824,7 @@ def _execute_rows_transaction(
     idempotency_key: Optional[str] = None,
     user_id: Optional[int] = None,
     reconcile_missing: bool = False,
+    snapshot_bundle: Optional[Dict[str, Any]] = None,
 ) -> SheetSyncRun:
     if idempotency_key:
         existing_run = db.execute(
@@ -1204,6 +1851,11 @@ def _execute_rows_transaction(
         started_at=now_ts,
     )
     try:
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            db.execute(
+                select(SheetSyncSource).where(SheetSyncSource.id == source.id).with_for_update()
+            ).scalar_one()
+
         db.add(run)
         db.flush()
 
@@ -1267,7 +1919,13 @@ def _execute_rows_transaction(
             try:
                 if source.entity_type == "guest_tracker":
                     action, ent_id, note = _apply_guest_tracker_row(
-                        db, source=source, event_id=event_id, normalized=normalized, existing_state=st, now_ts=now_ts
+                        db,
+                        source=source,
+                        event_id=event_id,
+                        normalized=normalized,
+                        existing_state=st,
+                        now_ts=now_ts,
+                        clear_missing_fields=reconcile_missing,
                     )
                 elif source.entity_type == "employees":
                     action, ent_id, note = _apply_employee_row(
@@ -1353,6 +2011,17 @@ def _execute_rows_transaction(
             else 0
         )
 
+        snapshot_summary: Dict[str, Any] = {}
+        if snapshot_bundle is not None:
+            snapshot_summary = _persist_full_worksheet_snapshot(
+                db,
+                source=source,
+                run=run,
+                event_id=event_id,
+                snapshot_bundle=snapshot_bundle,
+                now_ts=now_ts,
+            )
+
         run.rows_inserted = inserted
         run.rows_updated = updated
         run.rows_unchanged = unchanged
@@ -1364,6 +2033,7 @@ def _execute_rows_transaction(
         run.summary_payload = {
             "db_record_count_after_sync": _entity_db_count(db, source),
             "reconciled_missing_rows": reconcile_missing,
+            **snapshot_summary,
         }
 
         source.last_synced_at = now_ts
@@ -1389,6 +2059,7 @@ def _execute_rows_transaction(
                 "soft_deactivated": deactivated,
                 "skipped_conflict": conflict_skipped,
                 "failed": failed,
+                **snapshot_summary,
             },
         )
         db.commit()
@@ -1425,7 +2096,8 @@ def approve_and_execute_initial_sync(
         raise BadRequestException("Run initial sync preview before approving initial production synchronization.")
 
     sheets_client = client or get_google_sheets_client()
-    _, rows = _load_full_sheet_rows(source, sheets_client)
+    snapshot_bundle = _fetch_snapshot_bundle(source, sheets_client)
+    _, rows = _extract_section_b_rows_from_values(source, snapshot_bundle["unformatted_values"])
     source.initial_sync_approved = True
     return _execute_rows_transaction(
         db,
@@ -1435,6 +2107,7 @@ def approve_and_execute_initial_sync(
         rows=rows,
         user_id=user_id,
         reconcile_missing=True,
+        snapshot_bundle=snapshot_bundle,
     )
 
 
@@ -1447,6 +2120,7 @@ def process_webhook_changes(
     delivery_id: Optional[str],
     edited_rows: List[Dict[str, Any]],
     reconcile_recommended: bool = False,
+    edited_range: Optional[str] = None,
     client: Optional[SheetsClientProtocol] = None,
 ) -> Dict[str, Any]:
     sid = spreadsheet_id.strip()
@@ -1479,10 +2153,30 @@ def process_webhook_changes(
         if dup:
             return {"status": "duplicate_ignored", "run_id": dup.id, "source_id": source.id, "duplicate": True}
 
-    if trigger_type == "remove_row" or (reconcile_recommended and not edited_rows):
-        sheets_client = client or get_google_sheets_client()
+    any_above_data_start = any(int(item.get("row_number") or 0) < source.data_start_row for item in edited_rows)
+    batch_rows: List[Tuple[int, Dict[str, Any]]] = []
+    any_cleared_data_row = False
+    for item in edited_rows:
+        r_num = int(item.get("row_number") or 0)
+        vals = item.get("values") or {}
+        if r_num >= source.data_start_row:
+            if any(_normalize_cell_str(v) is not None for v in vals.values()):
+                batch_rows.append((r_num, vals))
+            else:
+                any_cleared_data_row = True
+
+    wants_full_reconcile = (
+        trigger_type in {"remove_row", "change", "sheet_edit", "section_a_edit"}
+        or any_above_data_start
+        or (reconcile_recommended and not edited_rows)
+        or (any_cleared_data_row and not batch_rows)
+    )
+
+    sheets_client = client or get_google_sheets_client()
+    if wants_full_reconcile:
         if sheets_client.is_configured():
-            _, full_rows = _load_full_sheet_rows(source, sheets_client)
+            snapshot_bundle = _fetch_snapshot_bundle(source, sheets_client)
+            _, full_rows = _extract_section_b_rows_from_values(source, snapshot_bundle["unformatted_values"])
             run = _execute_rows_transaction(
                 db,
                 source=source,
@@ -1491,19 +2185,31 @@ def process_webhook_changes(
                 rows=full_rows,
                 idempotency_key=delivery_id,
                 reconcile_missing=True,
+                snapshot_bundle=snapshot_bundle,
             )
-            return {"status": run.status, "run_id": run.id, "source_id": source.id, "duplicate": False}
-
-    batch_rows: List[Tuple[int, Dict[str, Any]]] = []
-    for item in edited_rows:
-        r_num = int(item.get("row_number") or 0)
-        vals = item.get("values") or {}
-        if r_num >= source.data_start_row and any(_normalize_cell_str(v) is not None for v in vals.values()):
-            batch_rows.append((r_num, vals))
+            return {
+                "status": run.status,
+                "run_id": run.id,
+                "source_id": source.id,
+                "duplicate": False,
+                "rows_inserted": run.rows_inserted,
+                "rows_updated": run.rows_updated,
+                "rows_unchanged": run.rows_unchanged,
+                "rows_soft_deactivated": run.rows_soft_deactivated,
+                "rows_failed": run.rows_failed,
+                "snapshot_revision": source.snapshot_revision,
+            }
+        if not batch_rows:
+            return {"status": "no_applicable_rows", "source_id": source.id, "duplicate": False}
 
     if not batch_rows:
         return {"status": "no_applicable_rows", "source_id": source.id, "duplicate": False}
 
+    snapshot_bundle = (
+        _fetch_snapshot_bundle(source, sheets_client)
+        if reconcile_recommended and sheets_client.is_configured()
+        else None
+    )
     run = _execute_rows_transaction(
         db,
         source=source,
@@ -1511,7 +2217,8 @@ def process_webhook_changes(
         trigger_source="apps_script_webhook",
         rows=batch_rows,
         idempotency_key=delivery_id,
-        reconcile_missing=bool(reconcile_recommended and trigger_type == "remove_row"),
+        reconcile_missing=bool(reconcile_recommended and (trigger_type == "remove_row" or any_cleared_data_row)),
+        snapshot_bundle=snapshot_bundle,
     )
     return {
         "status": run.status,
@@ -1521,7 +2228,9 @@ def process_webhook_changes(
         "rows_inserted": run.rows_inserted,
         "rows_updated": run.rows_updated,
         "rows_unchanged": run.rows_unchanged,
+        "rows_soft_deactivated": run.rows_soft_deactivated,
         "rows_failed": run.rows_failed,
+        "snapshot_revision": source.snapshot_revision,
     }
 
 
@@ -1539,7 +2248,8 @@ def reconcile_source(
     if not source.initial_sync_approved:
         raise BadRequestException("Cannot reconcile before initial full synchronization is approved.")
     sheets_client = client or get_google_sheets_client()
-    _, rows = _load_full_sheet_rows(source, sheets_client)
+    snapshot_bundle = _fetch_snapshot_bundle(source, sheets_client)
+    _, rows = _extract_section_b_rows_from_values(source, snapshot_bundle["unformatted_values"])
     return _execute_rows_transaction(
         db,
         source=source,
@@ -1548,6 +2258,7 @@ def reconcile_source(
         rows=rows,
         user_id=user_id,
         reconcile_missing=True,
+        snapshot_bundle=snapshot_bundle,
     )
 
 
@@ -1698,6 +2409,13 @@ def get_live_sync_revision(db: Session) -> Dict[str, Any]:
         .order_by(SheetSyncSource.id)
     ).scalars().all()
     last_synced_at = db.execute(select(func.max(SheetSyncSource.last_synced_at))).scalar_one_or_none()
+    snapshot_ids = [s.current_published_snapshot_id for s in active_sources if s.current_published_snapshot_id]
+    snapshot_rev = max((int(s.snapshot_revision or 0) for s in active_sources), default=0)
+    snapshot_captured_at = (
+        db.execute(select(func.max(SheetSnapshot.captured_at)).where(SheetSnapshot.id.in_(snapshot_ids))).scalar_one_or_none()
+        if snapshot_ids
+        else None
+    )
     errored = next((s for s in active_sources if s.last_sync_status in {"error", "partial_error"} or s.last_error_message), None)
     last_sync_status = (
         errored.last_sync_status
@@ -1707,13 +2425,145 @@ def get_live_sync_revision(db: Session) -> Dict[str, Any]:
     last_error_message = errored.last_error_message if errored is not None else None
     run_id = latest_run.id if latest_run else 0
     audit_id = int(latest_audit[0]) if latest_audit else 0
-    revision = f"r{run_id}-a{audit_id}"
+    revision = f"r{run_id}-s{snapshot_rev}-a{audit_id}"
     return {
         "revision": revision,
+        "snapshot_revision": snapshot_rev,
+        "snapshot_captured_at": snapshot_captured_at,
         "active_sources_count": len(active_sources),
         "last_synced_at": last_synced_at,
         "last_run_status": latest_run.status if latest_run else None,
         "last_run_type": latest_run.run_type if latest_run else None,
         "last_sync_status": last_sync_status,
         "last_error_message": last_error_message,
+    }
+
+
+def get_published_worksheet_snapshot(
+    db: Session,
+    *,
+    source_id: Optional[int] = None,
+    include_cells: bool = False,
+) -> Dict[str, Any]:
+    """Return the latest atomically published full-worksheet snapshot for dashboard and inspection views."""
+    stmt = select(SheetSyncSource).where(SheetSyncSource.entity_type == "guest_tracker")
+    if source_id is not None:
+        stmt = stmt.where(SheetSyncSource.id == source_id)
+    else:
+        stmt = stmt.where(
+            SheetSyncSource.sync_enabled.is_(True),
+            SheetSyncSource.initial_sync_approved.is_(True),
+        ).order_by(SheetSyncSource.id.asc())
+
+    source = db.execute(stmt.limit(1)).scalar_one_or_none()
+    if not source or not source.current_published_snapshot_id:
+        return {
+            "has_snapshot": False,
+            "source_id": source.id if source else None,
+            "snapshot_id": None,
+            "revision_number": int(source.snapshot_revision or 0) if source else 0,
+            "spreadsheet_id": source.spreadsheet_id if source else None,
+            "spreadsheet_title": None,
+            "worksheet_name": source.worksheet_name if source else None,
+            "used_range": None,
+            "row_count": 0,
+            "column_count": 0,
+            "populated_cell_count": 0,
+            "content_hash": None,
+            "captured_at": None,
+            "last_synced_at": source.last_synced_at if source else None,
+            "last_sync_status": source.last_sync_status if source else None,
+            "last_error_message": source.last_error_message if source else None,
+            "section_a_present": False,
+            "section_a_title": None,
+            "section_a_header_row": None,
+            "section_a_columns": [],
+            "section_a_rows": [],
+            "section_a_totals": None,
+            "section_b_meta": {},
+            "cells": [],
+        }
+
+    snap = db.get(SheetSnapshot, source.current_published_snapshot_id)
+    if not snap or snap.status != "published":
+        return {
+            "has_snapshot": False,
+            "source_id": source.id,
+            "snapshot_id": None,
+            "revision_number": int(source.snapshot_revision or 0),
+            "spreadsheet_id": source.spreadsheet_id,
+            "spreadsheet_title": None,
+            "worksheet_name": source.worksheet_name,
+            "used_range": None,
+            "row_count": 0,
+            "column_count": 0,
+            "populated_cell_count": 0,
+            "content_hash": None,
+            "captured_at": None,
+            "last_synced_at": source.last_synced_at,
+            "last_sync_status": source.last_sync_status,
+            "last_error_message": source.last_error_message,
+            "section_a_present": False,
+            "section_a_title": None,
+            "section_a_header_row": None,
+            "section_a_columns": [],
+            "section_a_rows": [],
+            "section_a_totals": None,
+            "section_b_meta": {},
+            "cells": [],
+        }
+
+    sa = snap.section_a_payload or {}
+    cells_out: List[Dict[str, Any]] = []
+    if include_cells:
+        cell_rows = (
+            db.execute(
+                select(SheetSnapshotCell)
+                .where(SheetSnapshotCell.snapshot_id == snap.id)
+                .order_by(SheetSnapshotCell.row_number, SheetSnapshotCell.col_index)
+            )
+            .scalars()
+            .all()
+        )
+        cells_out = [
+            {
+                "row_number": c.row_number,
+                "col_index": c.col_index,
+                "col_letter": c.col_letter,
+                "coordinate": c.coordinate,
+                "section": c.section,
+                "evaluated_value": c.evaluated_value,
+                "display_value": c.display_value,
+                "numeric_value": float(c.numeric_value) if c.numeric_value is not None else None,
+                "formula": c.formula,
+                "value_type": c.value_type,
+            }
+            for c in cell_rows
+        ]
+
+    return {
+        "has_snapshot": True,
+        "source_id": source.id,
+        "snapshot_id": snap.id,
+        "revision_number": snap.revision_number,
+        "spreadsheet_id": source.spreadsheet_id,
+        "spreadsheet_title": snap.spreadsheet_title,
+        "worksheet_name": snap.worksheet_name,
+        "used_range": snap.used_range,
+        "row_count": snap.row_count,
+        "column_count": snap.column_count,
+        "populated_cell_count": snap.populated_cell_count,
+        "content_hash": snap.content_hash,
+        "captured_at": snap.captured_at,
+        "last_synced_at": source.last_synced_at,
+        "last_sync_status": source.last_sync_status,
+        "last_error_message": source.last_error_message,
+        "section_a_present": bool(sa.get("present")),
+        "section_a_title": sa.get("title"),
+        "section_a_header_row": sa.get("header_row"),
+        "section_a_columns": sa.get("columns") or [],
+        "section_a_rows": sa.get("rows") or [],
+        "section_a_totals": sa.get("totals"),
+        "section_b_meta": snap.section_b_meta or {},
+        "cells": cells_out,
     }

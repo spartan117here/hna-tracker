@@ -1,9 +1,10 @@
 import React from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarDays, CheckCircle2, Clock, RefreshCw, Users } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
-import type { DashboardResponse } from "../types/api";
+import type { DashboardResponse, WorksheetSectionACellValue, WorksheetSnapshot } from "../types/api";
 import { AlertBanner, Card, KpiCard, PageHeader, StatusBadge, statusVariant } from "../components/UI";
+import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
 import { OFFICIAL_SOURCES, OFFICIAL_SOURCE_TARGETS } from "../utils/sources";
 
 interface InvitationReportRow {
@@ -72,10 +73,62 @@ function parseAttendanceSummaries(
   return { feb6, feb7 };
 }
 
+interface SourceDisplayRow {
+  row_number?: number;
+  source: string;
+  invite_target: number | string | null;
+  personal_invitations: number | string | null;
+  confirmed: number | string | null;
+  gold_weight: number | string | null;
+  diamond_cts: number | string | null;
+  cells?: Record<string, WorksheetSectionACellValue>;
+}
+
+function fmtSheetMetric(val: number | string | null | undefined, digits = 0, unit = ""): string {
+  if (val === null || val === undefined || val === "") return "—";
+  if (typeof val === "string" && val.trim().startsWith("#")) return val.trim();
+  const num = Number(val);
+  if (!Number.isFinite(num)) return "—";
+  const formatted = digits > 0 ? num.toFixed(digits) : String(num);
+  return unit ? `${formatted} ${unit}` : formatted;
+}
+
+function sumNullableColumn(rows: SourceDisplayRow[], key: keyof SourceDisplayRow): number | null {
+  const numericVals = rows
+    .map((r) => r[key])
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  if (numericVals.length === 0) return null;
+  return numericVals.reduce((acc, v) => acc + v, 0);
+}
+
+function renderSheetCell(
+  val: number | string | null | undefined,
+  cell: WorksheetSectionACellValue | undefined,
+  digits = 0,
+  unit = ""
+): React.ReactNode {
+  const text = fmtSheetMetric(val, digits, unit);
+  const formula = cell?.formula;
+  if (!formula) return text;
+  return (
+    <span title={`Google Sheet ${cell?.coordinate || ""} formula: ${formula}`} className="inline-flex items-center gap-1 justify-end">
+      <span>{text}</span>
+      <span className="text-[9px] px-1 py-0.2 rounded bg-navy-100 text-navy-700 font-mono">fx</span>
+    </span>
+  );
+}
+
 export const OverviewPage: React.FC = () => {
+  const qc = useQueryClient();
+
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
     queryFn: async () => (await apiClient.get<DashboardResponse>("/reports/dashboard")).data,
+  });
+
+  const snapshotQuery = useQuery({
+    queryKey: ["sheets-snapshot"],
+    queryFn: async () => (await apiClient.get<WorksheetSnapshot>("/sheets-sync/snapshot")).data,
   });
 
   const invitationsReportQuery = useQuery({
@@ -91,6 +144,12 @@ export const OverviewPage: React.FC = () => {
   const data = dashboardQuery.data;
   const kpis = data?.kpis;
   const activeCustomers = kpis ? kpis.total_customers ?? kpis.total_invited : 0;
+
+  const rawSnapshot = snapshotQuery.data;
+  const snapshot =
+    rawSnapshot && typeof rawSnapshot === "object" && !Array.isArray(rawSnapshot) && rawSnapshot.has_snapshot
+      ? rawSnapshot
+      : null;
 
   const d1 = data?.event?.start_date || "2027-02-06";
   const d2 = data?.event?.end_date || "2027-02-07";
@@ -119,43 +178,118 @@ export const OverviewPage: React.FC = () => {
 
   const sessionSummaries = parseAttendanceSummaries(reportRows, d1, d2);
 
-  // Ordered Invite Progress by Source rows backed strictly by live DB records
-  const bySourceMap = new Map((data?.source_progress || []).map((row) => [row.source, row]));
-  const orderedRows = OFFICIAL_SOURCES.map((src) => {
-    const found = bySourceMap.get(src);
-    return (
-      found || {
-        source: src,
-        invite_target: OFFICIAL_SOURCE_TARGETS[src] ?? 0,
-        invited: 0,
-        personal_invitations: 0,
-        confirmed: 0,
-        gold_weight: 0,
-        diamond_cts: 0,
-        silver_weight: 0,
+  const hasSnapshotSectionA = Boolean(snapshot?.section_a_present && (snapshot.section_a_rows?.length ?? 0) > 0);
+  const hasDashboardSectionA = Boolean(data?.section_a_source && (data?.source_progress?.length ?? 0) > 0);
+  const usingLiveSectionASnapshot = hasSnapshotSectionA || hasDashboardSectionA;
+
+  let orderedRows: SourceDisplayRow[];
+  let totalRow: SourceDisplayRow;
+
+  if (hasSnapshotSectionA && snapshot) {
+    orderedRows = snapshot.section_a_rows.map((r) => ({
+      row_number: r.row_number,
+      source: r.source,
+      invite_target: r.invite_target ?? null,
+      personal_invitations: r.personal_invitation ?? null,
+      confirmed: r.confirmed_customers ?? null,
+      gold_weight: r.gold_weight ?? null,
+      diamond_cts: r.diamond_cts ?? null,
+      cells: r.cells,
+    }));
+    const t = snapshot.section_a_totals;
+    totalRow = t
+      ? {
+          row_number: t.row_number,
+          source: t.source || "TOTAL",
+          invite_target: t.invite_target ?? null,
+          personal_invitations: t.personal_invitation ?? null,
+          confirmed: t.confirmed_customers ?? null,
+          gold_weight: t.gold_weight ?? null,
+          diamond_cts: t.diamond_cts ?? null,
+          cells: t.cells,
+        }
+      : {
+          source: "TOTAL",
+          invite_target: sumNullableColumn(orderedRows, "invite_target"),
+          personal_invitations: sumNullableColumn(orderedRows, "personal_invitations"),
+          confirmed: sumNullableColumn(orderedRows, "confirmed"),
+          gold_weight: sumNullableColumn(orderedRows, "gold_weight"),
+          diamond_cts: sumNullableColumn(orderedRows, "diamond_cts"),
+        };
+  } else if (hasDashboardSectionA && data) {
+    orderedRows = data.source_progress.map((r) => ({
+      row_number: r.row_number,
+      source: r.source,
+      invite_target: r.invite_target ?? null,
+      personal_invitations: r.personal_invitations ?? null,
+      confirmed: r.confirmed ?? null,
+      gold_weight: r.gold_weight ?? null,
+      diamond_cts: r.diamond_cts ?? null,
+      cells: r.cells,
+    }));
+    const t = data.source_totals;
+    totalRow = t
+      ? {
+          row_number: t.row_number,
+          source: t.source || "TOTAL",
+          invite_target: t.invite_target ?? null,
+          personal_invitations: t.personal_invitations ?? null,
+          confirmed: t.confirmed ?? null,
+          gold_weight: t.gold_weight ?? null,
+          diamond_cts: t.diamond_cts ?? null,
+          cells: t.cells,
+        }
+      : {
+          source: "TOTAL",
+          invite_target: sumNullableColumn(orderedRows, "invite_target"),
+          personal_invitations: sumNullableColumn(orderedRows, "personal_invitations"),
+          confirmed: sumNullableColumn(orderedRows, "confirmed"),
+          gold_weight: sumNullableColumn(orderedRows, "gold_weight"),
+          diamond_cts: sumNullableColumn(orderedRows, "diamond_cts"),
+        };
+  } else {
+    const bySourceMap = new Map((data?.source_progress || []).map((row) => [row.source, row]));
+    orderedRows = OFFICIAL_SOURCES.map((src) => {
+      const found = bySourceMap.get(src);
+      return (
+        found || {
+          source: src,
+          invite_target: OFFICIAL_SOURCE_TARGETS[src] ?? 0,
+          personal_invitations: 0,
+          confirmed: 0,
+          gold_weight: 0,
+          diamond_cts: 0,
+        }
+      );
+    });
+    for (const row of data?.source_progress || []) {
+      if (!OFFICIAL_SOURCES.includes(row.source as (typeof OFFICIAL_SOURCES)[number])) {
+        orderedRows.push(row);
       }
-    );
-  });
-  for (const row of data?.source_progress || []) {
-    if (!OFFICIAL_SOURCES.includes(row.source as (typeof OFFICIAL_SOURCES)[number])) {
-      orderedRows.push(row);
     }
+    totalRow = {
+      source: "TOTAL",
+      invite_target: sumNullableColumn(orderedRows, "invite_target") ?? 0,
+      personal_invitations: sumNullableColumn(orderedRows, "personal_invitations") ?? 0,
+      confirmed: sumNullableColumn(orderedRows, "confirmed") ?? 0,
+      gold_weight: sumNullableColumn(orderedRows, "gold_weight") ?? 0,
+      diamond_cts: sumNullableColumn(orderedRows, "diamond_cts") ?? 0,
+    };
   }
 
-  const totalRow = {
-    invite_target: orderedRows.reduce((acc, r) => acc + Number(r.invite_target || 0), 0),
-    personal_invitations: orderedRows.reduce((acc, r) => acc + Number(r.personal_invitations || 0), 0),
-    confirmed: orderedRows.reduce((acc, r) => acc + Number(r.confirmed || 0), 0),
-    gold_weight: orderedRows.reduce((acc, r) => acc + Number(r.gold_weight || 0), 0),
-    diamond_cts: orderedRows.reduce((acc, r) => acc + Number(r.diamond_cts || 0), 0),
-  };
+  const effectiveSnapshotRev = snapshot?.revision_number || data?.worksheet_snapshot?.revision_number || 0;
+  const effectiveWorksheetName = snapshot?.worksheet_name || data?.worksheet_snapshot?.worksheet_name || "Guest Tracker";
+  const effectiveUsedRange = snapshot?.used_range || data?.worksheet_snapshot?.used_range;
+  const snapshotSyncError = snapshot?.last_error_message || data?.worksheet_snapshot?.last_error_message || null;
 
   const handleRefresh = () => {
+    invalidateHnaOperationalQueries(qc);
     dashboardQuery.refetch();
+    snapshotQuery.refetch();
     invitationsReportQuery.refetch();
   };
 
-  const isFetchingAny = dashboardQuery.isFetching || invitationsReportQuery.isFetching;
+  const isFetchingAny = dashboardQuery.isFetching || snapshotQuery.isFetching || invitationsReportQuery.isFetching;
 
   return (
     <div>
@@ -199,16 +333,24 @@ export const OverviewPage: React.FC = () => {
           <KpiCard
             label="Active Customers"
             value={activeCustomers}
-            sublabel={`Event target: ${kpis.total_target}`}
+            sublabel={
+              usingLiveSectionASnapshot
+                ? `Target: ${fmtSheetMetric(kpis.total_target)} · Sheet Invited: ${fmtSheetMetric(kpis.personal_invitations)}`
+                : `Event target: ${fmtSheetMetric(kpis.total_target)}`
+            }
             icon={<Users className="w-4 h-4 sm:w-5 sm:h-5" />}
             accent="navy"
           />
           <KpiCard
             label="Confirmed"
-            value={kpis.confirmed_customers}
+            value={fmtSheetMetric(kpis.confirmed_customers)}
             sublabel={
-              kpis.total_invited > 0
-                ? `${Math.round((kpis.confirmed_customers / kpis.total_invited) * 100)}% of ${kpis.total_invited} invited`
+              kpis.confirmed_customers !== null && (kpis.personal_invitations || kpis.total_invited)
+                ? `${Math.round(
+                    (Number(kpis.confirmed_customers) /
+                      Number(usingLiveSectionASnapshot ? kpis.personal_invitations || kpis.total_invited : kpis.total_invited)) *
+                      100
+                  )}% of ${usingLiveSectionASnapshot ? kpis.personal_invitations || kpis.total_invited : kpis.total_invited} invited`
                 : "Confirmed guests"
             }
             icon={<CheckCircle2 className="w-4 h-4 sm:w-5 sm:h-5" />}
@@ -316,11 +458,11 @@ export const OverviewPage: React.FC = () => {
                 </div>
               ))}
             </div>
-            <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
               <span>Total Interest Declared</span>
               <span className="font-semibold text-navy-900 tabular-nums">
-                Gold: {Number(kpis.gold_weight || 0).toFixed(2)} g · Diamond: {Number(kpis.diamond_cts || 0).toFixed(2)} cts · Silver:{" "}
-                {Number(kpis.silver_weight || 0).toFixed(2)} g
+                Gold: {fmtSheetMetric(kpis.gold_weight, 2, "g")} · Diamond: {fmtSheetMetric(kpis.diamond_cts, 2, "cts")} · Silver:{" "}
+                {fmtSheetMetric(kpis.silver_weight, 2, "g")}
               </span>
             </div>
           </Card>
@@ -330,10 +472,21 @@ export const OverviewPage: React.FC = () => {
       {/* Permanent Invite Progress by Source Table */}
       <Card
         title="Invite Progress by Source"
-        subtitle="Live counts from Guest Tracker across all 13 sources"
+        subtitle={
+          usingLiveSectionASnapshot
+            ? `Live Section A snapshot from ${effectiveWorksheetName}${effectiveSnapshotRev > 0 ? ` · Revision #${effectiveSnapshotRev}` : ""}${effectiveUsedRange ? ` (${effectiveUsedRange})` : ""}`
+            : "Live counts from Guest Tracker across all 13 sources"
+        }
         actions={<span className="text-[11px] font-medium text-gold-700 sm:hidden">Swipe table →</span>}
         className="mb-5"
       >
+        {snapshotSyncError && (
+          <div className="mb-3">
+            <AlertBanner type="warning" title="Latest Background Sync Reported an Issue (Showing Last Valid Snapshot)">
+              {snapshotSyncError}
+            </AlertBanner>
+          </div>
+        )}
         <div className="overflow-x-auto -mx-4 sm:mx-0">
           <table className="w-full text-xs sm:text-sm text-left border-collapse min-w-[540px]">
             <thead className="bg-navy-900 text-white text-[11px] uppercase tracking-wide">
@@ -349,21 +502,25 @@ export const OverviewPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 bg-white">
-              {orderedRows.map((row) => (
-                <tr key={row.source} className="hover:bg-slate-50">
+              {orderedRows.map((row, idx) => (
+                <tr key={`${row.source}-${row.row_number ?? idx}`} className="hover:bg-slate-50">
                   <td className="py-2 px-3 font-semibold text-navy-900 sticky left-0 bg-white z-10 border-r border-slate-200 whitespace-nowrap">
                     {row.source}
                   </td>
-                  <td className="py-2 px-2.5 text-right tabular-nums text-slate-600">{row.invite_target}</td>
-                  <td className="py-2 px-2.5 text-right tabular-nums font-medium text-navy-900">
-                    {row.personal_invitations}
+                  <td className="py-2 px-2.5 text-right tabular-nums text-slate-600">
+                    {renderSheetCell(row.invite_target, row.cells?.invite_target)}
                   </td>
-                  <td className="py-2 px-2.5 text-right tabular-nums font-medium text-emerald-700">{row.confirmed}</td>
+                  <td className="py-2 px-2.5 text-right tabular-nums font-medium text-navy-900">
+                    {renderSheetCell(row.personal_invitations, row.cells?.personal_invitation)}
+                  </td>
+                  <td className="py-2 px-2.5 text-right tabular-nums font-medium text-emerald-700">
+                    {renderSheetCell(row.confirmed, row.cells?.confirmed_customers)}
+                  </td>
                   <td className="py-2 px-2.5 text-right tabular-nums text-slate-700 whitespace-nowrap">
-                    {Number(row.gold_weight || 0).toFixed(2)} g
+                    {renderSheetCell(row.gold_weight, row.cells?.gold_weight, 2, "g")}
                   </td>
                   <td className="py-2 px-3 text-right tabular-nums text-slate-700 whitespace-nowrap">
-                    {Number(row.diamond_cts || 0).toFixed(2)} cts
+                    {renderSheetCell(row.diamond_cts, row.cells?.diamond_cts, 2, "cts")}
                   </td>
                 </tr>
               ))}
@@ -371,16 +528,22 @@ export const OverviewPage: React.FC = () => {
             <tfoot>
               <tr className="bg-gold-50 border-t-2 border-gold-400 font-bold text-navy-900">
                 <td className="py-2.5 px-3 sticky left-0 bg-gold-50 z-10 border-r border-gold-200 whitespace-nowrap">
-                  TOTAL
+                  {totalRow.source || "TOTAL"}
                 </td>
-                <td className="py-2.5 px-2.5 text-right tabular-nums">{totalRow.invite_target}</td>
-                <td className="py-2.5 px-2.5 text-right tabular-nums">{totalRow.personal_invitations}</td>
-                <td className="py-2.5 px-2.5 text-right tabular-nums text-emerald-800">{totalRow.confirmed}</td>
+                <td className="py-2.5 px-2.5 text-right tabular-nums">
+                  {renderSheetCell(totalRow.invite_target, totalRow.cells?.invite_target)}
+                </td>
+                <td className="py-2.5 px-2.5 text-right tabular-nums">
+                  {renderSheetCell(totalRow.personal_invitations, totalRow.cells?.personal_invitation)}
+                </td>
+                <td className="py-2.5 px-2.5 text-right tabular-nums text-emerald-800">
+                  {renderSheetCell(totalRow.confirmed, totalRow.cells?.confirmed_customers)}
+                </td>
                 <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap">
-                  {totalRow.gold_weight.toFixed(2)} g
+                  {renderSheetCell(totalRow.gold_weight, totalRow.cells?.gold_weight, 2, "g")}
                 </td>
                 <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
-                  {totalRow.diamond_cts.toFixed(2)} cts
+                  {renderSheetCell(totalRow.diamond_cts, totalRow.cells?.diamond_cts, 2, "cts")}
                 </td>
               </tr>
             </tfoot>

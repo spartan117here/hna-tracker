@@ -55,6 +55,8 @@ class SheetSyncSourceOut(BaseModel):
     last_sync_status: str
     last_error_message: Optional[str] = None
     webhook_event_count: int
+    current_published_snapshot_id: Optional[int] = None
+    snapshot_revision: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -113,12 +115,15 @@ class AppsScriptWebhookPayload(BaseModel):
     worksheet_name: str = Field(..., min_length=1, max_length=150)
     trigger_type: str = Field(default="edit", max_length=40)
     delivery_id: Optional[str] = Field(None, max_length=128)
+    edited_range: Optional[str] = Field(None, max_length=64)
     edited_rows: List[AppsScriptWebhookRow] = Field(default_factory=list)
     reconcile_recommended: bool = False
 
 
 class LiveSyncRevisionOut(BaseModel):
     revision: str
+    snapshot_revision: int = 0
+    snapshot_captured_at: Optional[datetime] = None
     active_sources_count: int
     last_synced_at: Optional[datetime] = None
     last_run_status: Optional[str] = None
@@ -127,3 +132,71 @@ class LiveSyncRevisionOut(BaseModel):
     last_error_message: Optional[str] = None
     sync_enabled: bool
     poll_interval_seconds: int
+
+
+class WorksheetSnapshotCellOut(BaseModel):
+    row_number: int
+    col_index: int
+    col_letter: str
+    coordinate: str
+    section: str
+    evaluated_value: Optional[str] = None
+    display_value: Optional[str] = None
+    numeric_value: Optional[float] = None
+    formula: Optional[str] = None
+    value_type: str
+
+
+class WorksheetSectionAColumnOut(BaseModel):
+    key: str
+    label: str
+    col_index: int
+    col_letter: str
+
+
+class WorksheetSectionACellValueOut(BaseModel):
+    coordinate: str
+    value: Any = None
+    display_value: Optional[str] = None
+    formula: Optional[str] = None
+    value_type: str = "blank"
+
+
+class WorksheetSectionARowOut(BaseModel):
+    row_number: int
+    source: str
+    canonical_source: Optional[str] = None
+    is_total_row: bool = False
+    invite_target: Optional[float | int | str] = None
+    personal_invitation: Optional[float | int | str] = None
+    confirmed_customers: Optional[float | int | str] = None
+    gold_weight: Optional[float | int | str] = None
+    diamond_cts: Optional[float | int | str] = None
+    cells: Dict[str, WorksheetSectionACellValueOut] = Field(default_factory=dict)
+
+
+class WorksheetSnapshotOut(BaseModel):
+    has_snapshot: bool
+    source_id: Optional[int] = None
+    snapshot_id: Optional[int] = None
+    revision_number: int = 0
+    spreadsheet_id: Optional[str] = None
+    spreadsheet_title: Optional[str] = None
+    worksheet_name: Optional[str] = None
+    used_range: Optional[str] = None
+    row_count: int = 0
+    column_count: int = 0
+    populated_cell_count: int = 0
+    content_hash: Optional[str] = None
+    captured_at: Optional[datetime] = None
+    last_synced_at: Optional[datetime] = None
+    last_sync_status: Optional[str] = None
+    last_error_message: Optional[str] = None
+    section_a_present: bool = False
+    section_a_title: Optional[str] = None
+    section_a_header_row: Optional[int] = None
+    section_a_columns: List[WorksheetSectionAColumnOut] = Field(default_factory=list)
+    section_a_rows: List[WorksheetSectionARowOut] = Field(default_factory=list)
+    section_a_totals: Optional[WorksheetSectionARowOut] = None
+    section_b_meta: Dict[str, Any] = Field(default_factory=dict)
+    cells: List[WorksheetSnapshotCellOut] = Field(default_factory=list)

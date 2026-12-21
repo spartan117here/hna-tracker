@@ -177,10 +177,26 @@ function onInstallableEdit(e) {
 
     const headerRow = _resolveHeaderRow(sheet, sheetName, cfg.headerRows);
     const dataStartRow = headerRow + 1;
-    const rowStart = Math.max(range.getRow(), dataStartRow);
+    const rawRowStart = range.getRow();
     const rowEnd = range.getLastRow();
-    if (rowEnd < dataStartRow) return;
+    const editedRangeA1 = range.getA1Notation();
 
+    // Edits in Section A (rows 1..headerRow-1), headers (row 23), or overlapping ranges trigger
+    // a full-worksheet snapshot webhook so summary cells, targets, formulas & cleared cells sync.
+    if (rawRowStart < dataStartRow) {
+      _postToBackend(cfg.baseUrl + "/sheets-sync/webhook", cfg.secret, {
+        spreadsheet_id: ssId,
+        worksheet_name: TARGET_WORKSHEET_NAME,
+        trigger_type: "sheet_edit",
+        delivery_id: _buildDeliveryId(ssId + "|" + TARGET_WORKSHEET_NAME + "|sheet|" + editedRangeA1),
+        edited_range: editedRangeA1,
+        edited_rows: [],
+        reconcile_recommended: true,
+      });
+      return;
+    }
+
+    const rowStart = rawRowStart;
     const lastCol = sheet.getLastColumn();
     if (lastCol <= 0) return;
 
@@ -223,6 +239,7 @@ function onInstallableEdit(e) {
         worksheet_name: TARGET_WORKSHEET_NAME,
         trigger_type: "remove_row",
         delivery_id: _buildDeliveryId(ssId + "|" + TARGET_WORKSHEET_NAME + "|rm|" + rowStart + "-" + rowEnd),
+        edited_range: editedRangeA1,
         edited_rows: [],
         reconcile_recommended: true,
       });
@@ -241,8 +258,9 @@ function onInstallableEdit(e) {
         worksheet_name: TARGET_WORKSHEET_NAME,
         trigger_type: triggerType,
         delivery_id: deliveryId,
+        edited_range: editedRangeA1,
         edited_rows: chunk,
-        reconcile_recommended: false,
+        reconcile_recommended: offset + BATCH_SIZE >= editedRows.length,
       });
     }
 
@@ -255,6 +273,7 @@ function onInstallableEdit(e) {
         delivery_id: _buildDeliveryId(
           ssId + "|" + TARGET_WORKSHEET_NAME + "|mixed-rm|" + rowStart + "-" + rowEnd
         ),
+        edited_range: editedRangeA1,
         edited_rows: [],
         reconcile_recommended: true,
       });
@@ -267,7 +286,13 @@ function onInstallableEdit(e) {
 function onInstallableChange(e) {
   if (!e) return;
   const changeType = String(e.changeType || "").toUpperCase();
-  if (changeType === "REMOVE_ROW" || changeType === "OTHER" || changeType === "INSERT_ROW") {
+  if (
+    changeType === "REMOVE_ROW" ||
+    changeType === "OTHER" ||
+    changeType === "INSERT_ROW" ||
+    changeType === "INSERT_COLUMN" ||
+    changeType === "REMOVE_COLUMN"
+  ) {
     const ss = e.source || SpreadsheetApp.getActive();
     const targetSheet = ss.getSheetByName(TARGET_WORKSHEET_NAME);
     if (!targetSheet) return;

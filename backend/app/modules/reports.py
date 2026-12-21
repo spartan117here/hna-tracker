@@ -26,6 +26,7 @@ from app.models.events import Event, EventSourceTarget
 from app.models.followups import Followup
 from app.models.organization import Branch, Employee
 from app.models.sales import Incentive, IncentivePolicy, Purchase, PurchaseAttribution
+from app.services.google_sheets_sync_service import get_published_worksheet_snapshot
 
 router = APIRouter(prefix="/reports", tags=["Dashboard & Reports"])
 
@@ -177,17 +178,88 @@ def get_dashboard_summary(
             bucket["diamond_cts"] = round(bucket["diamond_cts"] + float(inv.customer.diamond_cts or 0), 3)
             bucket["silver_weight"] = round(bucket["silver_weight"] + float(inv.customer.silver_weight or 0), 3)
 
-    source_list = list(source_stats.values())
-    source_totals = {
-        "source": "TOTAL",
-        "invite_target": sum(r["invite_target"] for r in source_list),
-        "invited": sum(r["invited"] for r in source_list),
-        "personal_invitations": sum(r["personal_invitations"] for r in source_list),
-        "confirmed": sum(r["confirmed"] for r in source_list),
-        "gold_weight": round(sum(r["gold_weight"] for r in source_list), 3),
-        "diamond_cts": round(sum(r["diamond_cts"] for r in source_list), 3),
-        "silver_weight": round(sum(r["silver_weight"] for r in source_list), 3),
-    }
+    db_source_list = list(source_stats.values())
+    snapshot_data = get_published_worksheet_snapshot(db) if (scoped_branch_id is None and scoped_emp_id is None) else None
+    use_section_a_snapshot = bool(
+        snapshot_data
+        and snapshot_data.get("has_snapshot")
+        and snapshot_data.get("section_a_present")
+        and (snapshot_data.get("section_a_rows") or [])
+    )
+
+    if use_section_a_snapshot and snapshot_data is not None:
+        sa_rows = snapshot_data.get("section_a_rows") or []
+        sa_totals = snapshot_data.get("section_a_totals")
+        source_list = []
+        for sa_row in sa_rows:
+            src_label = sa_row.get("source") or ""
+            canon_src = sa_row.get("canonical_source") or src_label
+            db_match = source_stats.get(canon_src) or source_stats.get(src_label)
+            source_list.append({
+                "row_number": sa_row.get("row_number"),
+                "source": src_label,
+                "canonical_source": canon_src,
+                "invite_target": sa_row.get("invite_target"),
+                "invited": db_match["invited"] if db_match else sa_row.get("personal_invitation"),
+                "personal_invitations": sa_row.get("personal_invitation"),
+                "confirmed": sa_row.get("confirmed_customers"),
+                "gold_weight": sa_row.get("gold_weight"),
+                "diamond_cts": sa_row.get("diamond_cts"),
+                "silver_weight": db_match["silver_weight"] if db_match else 0.0,
+                "cells": sa_row.get("cells") or {},
+            })
+
+        def _sum_non_null(rows_list: List[Dict[str, Any]], key: str) -> Optional[float | int]:
+            vals = [
+                r.get(key)
+                for r in rows_list
+                if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)
+            ]
+            if not vals:
+                return None
+            total_val = sum(float(v) for v in vals)
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+                return int(total_val)
+            return round(total_val, 3)
+
+        if sa_totals:
+            source_totals = {
+                "row_number": sa_totals.get("row_number"),
+                "source": sa_totals.get("source") or "Total",
+                "invite_target": sa_totals.get("invite_target"),
+                "invited": sum(r["invited"] for r in db_source_list) if db_source_list else sa_totals.get("personal_invitation"),
+                "personal_invitations": sa_totals.get("personal_invitation"),
+                "confirmed": sa_totals.get("confirmed_customers"),
+                "gold_weight": sa_totals.get("gold_weight"),
+                "diamond_cts": sa_totals.get("diamond_cts"),
+                "silver_weight": round(sum(r["silver_weight"] for r in db_source_list), 3),
+                "cells": sa_totals.get("cells") or {},
+            }
+        else:
+            source_totals = {
+                "source": "Total",
+                "invite_target": _sum_non_null(source_list, "invite_target"),
+                "invited": sum(r["invited"] for r in db_source_list),
+                "personal_invitations": _sum_non_null(source_list, "personal_invitations"),
+                "confirmed": _sum_non_null(source_list, "confirmed"),
+                "gold_weight": _sum_non_null(source_list, "gold_weight"),
+                "diamond_cts": _sum_non_null(source_list, "diamond_cts"),
+                "silver_weight": round(sum(r["silver_weight"] for r in db_source_list), 3),
+                "cells": {},
+            }
+    else:
+        source_list = db_source_list
+        source_totals = {
+            "source": "TOTAL",
+            "invite_target": sum(r["invite_target"] for r in source_list),
+            "invited": sum(r["invited"] for r in source_list),
+            "personal_invitations": sum(r["personal_invitations"] for r in source_list),
+            "confirmed": sum(r["confirmed"] for r in source_list),
+            "gold_weight": round(sum(r["gold_weight"] for r in source_list), 3),
+            "diamond_cts": round(sum(r["diamond_cts"] for r in source_list), 3),
+            "silver_weight": round(sum(r["silver_weight"] for r in source_list), 3),
+            "cells": {},
+        }
 
     # Branch-wise progress (participating branches)
     branch_stmt = select(Branch).where(Branch.is_participating.is_(True))
@@ -294,12 +366,24 @@ def get_dashboard_summary(
             "status": event.status,
         },
         "kpis": {
-            "total_target": total_target,
+            "total_target": (
+                source_totals.get("invite_target")
+                if use_section_a_snapshot
+                else total_target
+            ),
             "total_customers": total_customers,
             "total_employees": total_employees,
             "total_invited": len(invitations),
-            "personal_invitations": personal_inv,
-            "confirmed_customers": confirmed,
+            "personal_invitations": (
+                source_totals.get("personal_invitations")
+                if use_section_a_snapshot
+                else personal_inv
+            ),
+            "confirmed_customers": (
+                source_totals.get("confirmed")
+                if use_section_a_snapshot and source_totals.get("confirmed") is not None
+                else (None if use_section_a_snapshot else confirmed)
+            ),
             "pending_responses": pending_resp,
             "followups_completed": followups_completed,
             "followups_pending": followups_pending,
@@ -307,8 +391,16 @@ def get_dashboard_summary(
             "attendance_total_unique": len(unique_attended_customers),
             "day1_attended": day1_attended,
             "day2_attended": day2_attended,
-            "gold_weight": float(gold_total),
-            "diamond_cts": float(diamond_total),
+            "gold_weight": (
+                source_totals.get("gold_weight")
+                if use_section_a_snapshot
+                else float(gold_total)
+            ),
+            "diamond_cts": (
+                source_totals.get("diamond_cts")
+                if use_section_a_snapshot
+                else float(diamond_total)
+            ),
             "silver_weight": float(silver_total),
             "purchase_count": len(scoped_purchases),
             "eligible_purchase_count": len(eligible_purchases),
@@ -322,6 +414,22 @@ def get_dashboard_summary(
                 else None
             ),
         },
+        "section_a_source": use_section_a_snapshot,
+        "worksheet_snapshot": (
+            {
+                "snapshot_id": snapshot_data.get("snapshot_id"),
+                "revision_number": snapshot_data.get("revision_number"),
+                "worksheet_name": snapshot_data.get("worksheet_name"),
+                "used_range": snapshot_data.get("used_range"),
+                "section_a_title": snapshot_data.get("section_a_title"),
+                "captured_at": snapshot_data.get("captured_at"),
+                "last_synced_at": snapshot_data.get("last_synced_at"),
+                "last_sync_status": snapshot_data.get("last_sync_status"),
+                "last_error_message": snapshot_data.get("last_error_message"),
+            }
+            if snapshot_data and snapshot_data.get("has_snapshot")
+            else None
+        ),
         "source_progress": source_list,
         "source_totals": source_totals,
         "branch_progress": branch_progress,

@@ -396,6 +396,60 @@ export interface ImportBatchOut {
   confirmed_at?: string | null;
 }
 
+export interface WorksheetSectionACellValue {
+  coordinate: string;
+  value: string | number | boolean | null;
+  display_value?: string | null;
+  formula?: string | null;
+  value_type: string;
+}
+
+export interface WorksheetSectionAColumn {
+  key: string;
+  label: string;
+  col_index: number;
+  col_letter: string;
+}
+
+export interface WorksheetSectionARow {
+  row_number: number;
+  source: string;
+  canonical_source?: string | null;
+  is_total_row: boolean;
+  invite_target?: number | string | null;
+  personal_invitation?: number | string | null;
+  confirmed_customers?: number | string | null;
+  gold_weight?: number | string | null;
+  diamond_cts?: number | string | null;
+  cells?: Record<string, WorksheetSectionACellValue>;
+}
+
+export interface WorksheetSnapshot {
+  has_snapshot: boolean;
+  source_id?: number | null;
+  snapshot_id?: number | null;
+  revision_number: number;
+  spreadsheet_id?: string | null;
+  spreadsheet_title?: string | null;
+  worksheet_name?: string | null;
+  used_range?: string | null;
+  row_count: number;
+  column_count: number;
+  populated_cell_count: number;
+  content_hash?: string | null;
+  captured_at?: string | null;
+  last_synced_at?: string | null;
+  last_sync_status?: string | null;
+  last_error_message?: string | null;
+  section_a_present: boolean;
+  section_a_title?: string | null;
+  section_a_header_row?: number | null;
+  section_a_columns: WorksheetSectionAColumn[];
+  section_a_rows: WorksheetSectionARow[];
+  section_a_totals?: WorksheetSectionARow | null;
+  section_b_meta: Record<string, unknown>;
+}
+
 export interface DashboardResponse {
   event: {
     id: number;
@@ -408,12 +462,12 @@ export interface DashboardResponse {
     status: string;
   } | null;
   kpis: {
-    total_target: number;
+    total_target: number | string | null;
     total_customers?: number;
     total_employees?: number;
     total_invited: number;
-    personal_invitations: number;
-    confirmed_customers: number;
+    personal_invitations: number | string | null;
+    confirmed_customers: number | string | null;
     pending_responses: number;
     followups_completed: number;
     followups_pending?: number;
@@ -421,8 +475,8 @@ export interface DashboardResponse {
     attendance_total_unique: number;
     day1_attended: number;
     day2_attended: number;
-    gold_weight: number;
-    diamond_cts: number;
+    gold_weight: number | string | null;
+    diamond_cts: number | string | null;
     silver_weight: number;
     purchase_count: number;
     eligible_purchase_count: number;
@@ -432,25 +486,42 @@ export interface DashboardResponse {
     incentive_records_count: number;
     incentive_total_calculated?: number | null;
   };
+  section_a_source?: boolean;
+  worksheet_snapshot?: {
+    snapshot_id?: number | null;
+    revision_number?: number;
+    worksheet_name?: string | null;
+    used_range?: string | null;
+    section_a_title?: string | null;
+    captured_at?: string | null;
+    last_synced_at?: string | null;
+    last_sync_status?: string | null;
+    last_error_message?: string | null;
+  } | null;
   source_progress: {
+    row_number?: number;
     source: string;
-    invite_target: number;
-    invited: number;
-    personal_invitations: number;
-    confirmed: number;
-    gold_weight: number;
-    diamond_cts: number;
+    canonical_source?: string;
+    invite_target: number | string | null;
+    invited: number | string | null;
+    personal_invitations: number | string | null;
+    confirmed: number | string | null;
+    gold_weight: number | string | null;
+    diamond_cts: number | string | null;
     silver_weight: number;
+    cells?: Record<string, WorksheetSectionACellValue>;
   }[];
   source_totals?: {
+    row_number?: number;
     source: string;
-    invite_target: number;
-    invited: number;
-    personal_invitations: number;
-    confirmed: number;
-    gold_weight: number;
-    diamond_cts: number;
+    invite_target: number | string | null;
+    invited: number | string | null;
+    personal_invitations: number | string | null;
+    confirmed: number | string | null;
+    gold_weight: number | string | null;
+    diamond_cts: number | string | null;
     silver_weight: number;
+    cells?: Record<string, WorksheetSectionACellValue>;
   };
   branch_progress: {
     branch_id: number;
@@ -479,6 +550,8 @@ export interface DashboardResponse {
 
 export interface LiveSyncRevision {
   revision: string;
+  snapshot_revision?: number;
+  snapshot_captured_at?: string | null;
   active_sources_count: number;
   last_synced_at?: string | null;
   last_run_status?: string | null;
