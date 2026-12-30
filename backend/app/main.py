@@ -142,6 +142,7 @@ def _record_scheduler_failure(
                 return
             now_ts = datetime.now(timezone.utc)
             truncated = error_message[:2000]
+            src.last_checked_at = now_ts
             src.last_sync_status = "error"
             src.last_error_message = truncated
             err_db.add(
@@ -324,6 +325,7 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["ETag"],
     )
 
     api_v1 = APIRouter(prefix=cfg.API_V1_PREFIX)

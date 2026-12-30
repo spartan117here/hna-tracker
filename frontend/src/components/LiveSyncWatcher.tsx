@@ -1,22 +1,73 @@
-import React, { useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import React, { useEffect } from "react";
+import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
 import type { LiveSyncRevision } from "../types/api";
 import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
 
+interface ClientSyncCacheState {
+  etag: string | null;
+  lastSeenRevision: string | null;
+}
+
+const clientSyncStateMap = new WeakMap<QueryClient, ClientSyncCacheState>();
+
+function getClientSyncState(qc: QueryClient): ClientSyncCacheState {
+  let entry = clientSyncStateMap.get(qc);
+  if (!entry) {
+    entry = { etag: null, lastSeenRevision: null };
+    clientSyncStateMap.set(qc, entry);
+  }
+  return entry;
+}
+
+function readHeaderValue(headers: unknown, key: string): string | null {
+  if (!headers || typeof headers !== "object") return null;
+  const h = headers as Record<string, unknown> & { get?: (k: string) => string | null };
+  if (typeof h.get === "function") {
+    const val = h.get(key);
+    if (val) return String(val);
+  }
+  const matchKey = Object.keys(h).find((k) => k.toLowerCase() === key.toLowerCase());
+  return matchKey && h[matchKey] ? String(h[matchKey]) : null;
+}
+
 export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const qc = useQueryClient();
-  const prevRevisionRef = useRef<string | null>(null);
+  const syncState = getClientSyncState(qc);
 
   const { data, isFetching, isError, error, refetch } = useQuery({
     queryKey: ["sheets-live-revision"],
-    queryFn: async () => (await apiClient.get<LiveSyncRevision>("/sheets-sync/live-revision")).data,
+    queryFn: async () => {
+      const state = getClientSyncState(qc);
+      const cachedPayload = qc.getQueryData<LiveSyncRevision>(["sheets-live-revision"]);
+      const headers: Record<string, string> = {};
+      if (state.etag && cachedPayload) {
+        headers["If-None-Match"] = state.etag;
+      }
+
+      const resp = await apiClient.get<LiveSyncRevision>("/sheets-sync/live-revision", {
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        validateStatus: (statusCode) => (statusCode >= 200 && statusCode < 300) || statusCode === 304,
+      });
+
+      if (resp && resp.status === 304 && cachedPayload) {
+        return cachedPayload;
+      }
+
+      const payload = resp?.data ?? (resp as unknown as LiveSyncRevision);
+      const nextEtag =
+        readHeaderValue(resp?.headers, "etag") || (payload?.revision ? `"${payload.revision}"` : null);
+      if (nextEtag) {
+        state.etag = nextEtag;
+      }
+      return payload;
+    },
     retry: 1,
     staleTime: 0,
     refetchInterval: (query) => {
       const sec = query.state.data?.poll_interval_seconds;
-      return typeof sec === "number" && sec >= 5 ? sec * 1000 : 15000;
+      return typeof sec === "number" && sec >= 5 && sec <= 10 ? sec * 1000 : 8000;
     },
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
@@ -26,38 +77,42 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
 
   useEffect(() => {
     if (!revision) return;
-    if (prevRevisionRef.current !== null && prevRevisionRef.current !== revision) {
+    if (syncState.lastSeenRevision !== null && syncState.lastSeenRevision !== revision) {
       invalidateHnaOperationalQueries(qc);
     }
-    prevRevisionRef.current = revision;
-  }, [revision, qc]);
+    syncState.lastSeenRevision = revision;
+  }, [revision, qc, syncState]);
 
   const activeSources = typeof data?.active_sources_count === "number" ? data.active_sources_count : 0;
   const syncEnabled = Boolean(data?.sync_enabled);
-  const snapshotRev = typeof data?.snapshot_revision === "number" ? data.snapshot_revision : 0;
   const syncErrorMsg = isError
     ? `Sync check failed: ${extractErrorMessage(error)}`
     : data?.last_error_message ||
       (data?.last_sync_status === "error" || data?.last_run_status === "error"
-        ? "Latest background synchronization failed."
+        ? "Latest synchronization check encountered an error."
         : null);
   const hasError = Boolean(syncErrorMsg);
 
   const lastSyncedDate = data?.last_synced_at ? new Date(data.last_synced_at) : null;
+  const lastCheckedDate = data?.last_checked_at ? new Date(data.last_checked_at) : null;
   const lastSyncedShort = lastSyncedDate
     ? lastSyncedDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     : null;
-  const lastSyncedFull = lastSyncedDate ? lastSyncedDate.toLocaleString() : "Never synced";
-  const revSuffix = snapshotRev > 0 ? ` · Snap #${snapshotRev}` : "";
+  const lastSyncedFull = lastSyncedDate ? lastSyncedDate.toLocaleString() : "Awaiting first sync";
+  const lastCheckedFull = lastCheckedDate ? lastCheckedDate.toLocaleString() : null;
+  const tooltipText =
+    syncErrorMsg ||
+    `Last Synced: ${lastSyncedFull}${lastCheckedFull ? ` · Last Checked: ${lastCheckedFull}` : ""}`;
 
   const handleManualRefresh = () => {
+    syncState.etag = null;
     invalidateHnaOperationalQueries(qc);
     refetch();
   };
 
   if (compact) {
     return (
-      <div className="flex items-center gap-1.5" title={syncErrorMsg || `Last synced: ${lastSyncedFull}${revSuffix}`}>
+      <div className="flex items-center gap-1.5" title={tooltipText}>
         <div
           role="status"
           className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium border ${
@@ -81,7 +136,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
               : activeSources > 0
               ? lastSyncedShort
                 ? `Synced ${lastSyncedShort}`
-                : "Auto-Sync"
+                : "Live Sync"
               : "Awaiting Sync"}
           </span>
         </div>
@@ -101,7 +156,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
     <div className="flex items-center gap-2.5 text-xs">
       <div
         role="status"
-        title={syncErrorMsg || `Last synced: ${lastSyncedFull}${revSuffix}`}
+        title={tooltipText}
         className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border font-medium max-w-md ${
           hasError
             ? "border-rose-300 bg-rose-50 text-rose-800"
@@ -121,8 +176,8 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
           {hasError
             ? syncErrorMsg
             : activeSources > 0 && syncEnabled
-            ? `Auto-Sync Active${revSuffix} · ${lastSyncedFull !== "Never synced" ? `Last synced ${lastSyncedFull}` : "Ready"}`
-            : "Auto-Sync Pending"}
+            ? `Live Sync · ${lastSyncedShort ? `Last Synced ${lastSyncedFull}` : "Connected"}`
+            : "Live Sync Pending"}
         </span>
       </div>
       <button

@@ -51,7 +51,9 @@ class SheetSyncSourceOut(BaseModel):
     conflict_policy: str
     deletion_policy: str
     last_synced_at: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
     last_reconciled_at: Optional[datetime] = None
+    last_webhook_at: Optional[datetime] = None
     last_sync_status: str
     last_error_message: Optional[str] = None
     webhook_event_count: int
@@ -126,6 +128,9 @@ class LiveSyncRevisionOut(BaseModel):
     snapshot_captured_at: Optional[datetime] = None
     active_sources_count: int
     last_synced_at: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
+    last_webhook_at: Optional[datetime] = None
+    webhook_event_count: int = 0
     last_run_status: Optional[str] = None
     last_run_type: Optional[str] = None
     last_sync_status: Optional[str] = None
@@ -190,6 +195,8 @@ class WorksheetSnapshotOut(BaseModel):
     content_hash: Optional[str] = None
     captured_at: Optional[datetime] = None
     last_synced_at: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
+    last_webhook_at: Optional[datetime] = None
     last_sync_status: Optional[str] = None
     last_error_message: Optional[str] = None
     section_a_present: bool = False
@@ -223,6 +230,49 @@ class WorksheetSectionBRowOut(BaseModel):
     cells: Dict[str, WorksheetSectionBCellOut] = Field(default_factory=dict)
 
 
+class SectionBDistributionBucketOut(BaseModel):
+    key: str
+    label: str
+    count: int = 0
+    gold_weight: float = 0.0
+    diamond_cts: float = 0.0
+    silver_weight: float = 0.0
+
+
+class SectionBSessionCountOut(BaseModel):
+    key: str
+    label: str
+    count: int = 0
+
+
+class SectionBDateBreakdownOut(BaseModel):
+    key: str
+    label: str
+    count: int = 0
+    sessions: List[SectionBSessionCountOut] = Field(default_factory=list)
+
+
+class SectionBSessionDistributionOut(BaseModel):
+    key: str
+    label: str
+    feb6_count: int = 0
+    feb7_count: int = 0
+    total_count: int = 0
+
+
+class WorksheetSectionBAnalyticsOut(BaseModel):
+    total_customers: int = 0
+    total_gold_weight: float = 0.0
+    total_diamond_cts: float = 0.0
+    total_silver_weight: float = 0.0
+    feb6_count: int = 0
+    feb7_count: int = 0
+    category_distribution: List[SectionBDistributionBucketOut] = Field(default_factory=list)
+    source_distribution: List[SectionBDistributionBucketOut] = Field(default_factory=list)
+    date_distribution: List[SectionBDateBreakdownOut] = Field(default_factory=list)
+    session_distribution: List[SectionBSessionDistributionOut] = Field(default_factory=list)
+
+
 class WorksheetSectionBOut(BaseModel):
     has_snapshot: bool
     source_id: Optional[int] = None
@@ -233,13 +283,18 @@ class WorksheetSectionBOut(BaseModel):
     used_range: Optional[str] = None
     captured_at: Optional[datetime] = None
     last_synced_at: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
+    last_webhook_at: Optional[datetime] = None
     last_sync_status: Optional[str] = None
     last_error_message: Optional[str] = None
     section_b_title: Optional[str] = None
     header_row: Optional[int] = None
     data_start_row: Optional[int] = None
     columns: List[WorksheetSectionBColumnOut] = Field(default_factory=list)
+    column_roles: Dict[str, Optional[str]] = Field(default_factory=dict)
     source_options: List[str] = Field(default_factory=list)
+    category_options: List[str] = Field(default_factory=list)
+    analytics: Optional[WorksheetSectionBAnalyticsOut] = None
     items: List[WorksheetSectionBRowOut] = Field(default_factory=list)
     total: int = 0
     page: int = 1

@@ -38,7 +38,9 @@ class SheetSyncSource(TimestampMixin, Base):
         String(40), default="soft_deactivate", server_default="soft_deactivate", nullable=False
     )
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_webhook_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_sync_status: Mapped[str] = mapped_column(
         String(32), default="pending_initial_sync", server_default="pending_initial_sync", nullable=False, index=True
     )

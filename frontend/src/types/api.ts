@@ -477,6 +477,65 @@ export interface WorksheetSectionBRow {
   cells: Record<string, WorksheetSectionBCell>;
 }
 
+export interface SectionBColumnRoles {
+  cust_id?: string | null;
+  customer_name?: string | null;
+  mobile_number?: string | null;
+  customer_category?: string | null;
+  source?: string | null;
+  inviter_name?: string | null;
+  gold_weight?: string | null;
+  diamond_cts?: string | null;
+  silver_weight?: string | null;
+  feb6?: string | null;
+  feb6_session?: string | null;
+  feb7?: string | null;
+  feb7_session?: string | null;
+}
+
+export interface SectionBDistributionBucket {
+  key: string;
+  label: string;
+  count: number;
+  gold_weight: number;
+  diamond_cts: number;
+  silver_weight: number;
+}
+
+export interface SectionBSessionCount {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface SectionBDateBreakdown {
+  key: string;
+  label: string;
+  count: number;
+  sessions: SectionBSessionCount[];
+}
+
+export interface SectionBSessionDistribution {
+  key: string;
+  label: string;
+  feb6_count: number;
+  feb7_count: number;
+  total_count: number;
+}
+
+export interface WorksheetSectionBAnalytics {
+  total_customers: number;
+  total_gold_weight: number;
+  total_diamond_cts: number;
+  total_silver_weight: number;
+  feb6_count: number;
+  feb7_count: number;
+  category_distribution: SectionBDistributionBucket[];
+  source_distribution: SectionBDistributionBucket[];
+  date_distribution: SectionBDateBreakdown[];
+  session_distribution: SectionBSessionDistribution[];
+}
+
 export interface WorksheetSectionBResponse {
   has_snapshot: boolean;
   source_id?: number | null;
@@ -487,13 +546,18 @@ export interface WorksheetSectionBResponse {
   used_range?: string | null;
   captured_at?: string | null;
   last_synced_at?: string | null;
+  last_checked_at?: string | null;
+  last_webhook_at?: string | null;
   last_sync_status?: string | null;
   last_error_message?: string | null;
   section_b_title?: string | null;
   header_row?: number | null;
   data_start_row?: number | null;
   columns: WorksheetSectionBColumn[];
+  column_roles?: SectionBColumnRoles;
   source_options: string[];
+  category_options?: string[];
+  analytics?: WorksheetSectionBAnalytics | null;
   items: WorksheetSectionBRow[];
   total: number;
   page: number;
@@ -605,6 +669,9 @@ export interface LiveSyncRevision {
   snapshot_captured_at?: string | null;
   active_sources_count: number;
   last_synced_at?: string | null;
+  last_checked_at?: string | null;
+  last_webhook_at?: string | null;
+  webhook_event_count?: number;
   last_run_status?: string | null;
   last_run_type?: string | null;
   last_sync_status?: string | null;

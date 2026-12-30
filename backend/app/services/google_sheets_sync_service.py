@@ -29,7 +29,6 @@ from app.models.sync import (
     SheetSyncRun,
     SheetSyncSource,
 )
-from app.models.system import AuditLog
 from app.schemas.sales import PurchaseCreate
 from app.services.audit_service import log_audit
 from app.services.employee_matching_service import match_employee_name, normalize_employee_name
@@ -2305,6 +2304,16 @@ def _execute_rows_transaction(
                 now_ts=now_ts,
             )
 
+        snapshot_changed = bool(snapshot_summary.get("snapshot_changed"))
+        data_changed = bool(
+            run_type == "initial_sync"
+            or source.last_synced_at is None
+            or snapshot_changed
+            or inserted > 0
+            or updated > 0
+            or deactivated > 0
+        )
+
         run.rows_inserted = inserted
         run.rows_updated = updated
         run.rows_unchanged = unchanged
@@ -2316,16 +2325,20 @@ def _execute_rows_transaction(
         run.summary_payload = {
             "db_record_count_after_sync": _entity_db_count(db, source),
             "reconciled_missing_rows": reconcile_missing,
+            "data_changed": data_changed,
             **snapshot_summary,
         }
 
-        source.last_synced_at = now_ts
+        source.last_checked_at = now_ts
+        if data_changed:
+            source.last_synced_at = now_ts
         if reconcile_missing:
             source.last_reconciled_at = now_ts
         source.last_sync_status = "partial_error" if failed > 0 else "synced"
         source.last_error_message = None if failed == 0 else f"{failed} row(s) recorded validation/apply errors."
         if trigger_source == "apps_script_webhook":
             source.webhook_event_count += 1
+            source.last_webhook_at = now_ts
 
         log_audit(
             db,
@@ -2490,7 +2503,7 @@ def process_webhook_changes(
                     any_cleared_data_row = True
 
         wants_full_reconcile = (
-            trigger_type in {"remove_row", "change", "sheet_edit", "section_a_edit"}
+            trigger_type in {"remove_row", "change", "sheet_edit", "section_a_edit", "header_edit"}
             or any_above_data_start
             or any_cleared_data_row
             or (reconcile_recommended and not edited_rows)
@@ -2750,25 +2763,61 @@ def validate_managed_sheets_config(db: Session) -> Dict[str, Any]:
     }
 
 
+def _to_epoch_us(dt: Optional[datetime]) -> int:
+    if dt is None:
+        return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1_000_000)
+
+
 def get_live_sync_revision(db: Session) -> Dict[str, Any]:
-    """Lightweight monotonic revision indicator so frontend auto-refreshes when Google Sheets or backend data changes."""
+    """
+    Lightweight monotonic data-only revision indicator for ETag / 304 polling.
+    Never queries Google Sheets, full row sets, or AuditLog (so logins never trigger UI reloads),
+    and ignores no-op scheduler checks whose data/snapshot hash did not change.
+    """
     latest_run = db.execute(select(SheetSyncRun).order_by(SheetSyncRun.id.desc()).limit(1)).scalar_one_or_none()
-    latest_audit = db.execute(select(AuditLog.id, AuditLog.created_at).order_by(AuditLog.id.desc()).limit(1)).first()
     active_sources = db.execute(
-        select(SheetSyncSource).where(
+        select(SheetSyncSource)
+        .where(
             SheetSyncSource.sync_enabled.is_(True),
             SheetSyncSource.initial_sync_approved.is_(True),
         )
         .order_by(SheetSyncSource.id)
     ).scalars().all()
     last_synced_at = db.execute(select(func.max(SheetSyncSource.last_synced_at))).scalar_one_or_none()
+    last_checked_at = db.execute(select(func.max(SheetSyncSource.last_checked_at))).scalar_one_or_none()
+    last_webhook_at = db.execute(select(func.max(SheetSyncSource.last_webhook_at))).scalar_one_or_none()
+    webhook_event_count = sum(int(s.webhook_event_count or 0) for s in active_sources)
+
     snapshot_ids = [s.current_published_snapshot_id for s in active_sources if s.current_published_snapshot_id]
     snapshot_rev = max((int(s.snapshot_revision or 0) for s in active_sources), default=0)
-    snapshot_captured_at = (
-        db.execute(select(func.max(SheetSnapshot.captured_at)).where(SheetSnapshot.id.in_(snapshot_ids))).scalar_one_or_none()
-        if snapshot_ids
-        else None
+    snapshot_captured_at = None
+    snap_hash_tag = "none"
+    if snapshot_ids:
+        snap_rows = db.execute(
+            select(SheetSnapshot.id, SheetSnapshot.captured_at, SheetSnapshot.content_hash)
+            .where(SheetSnapshot.id.in_(snapshot_ids))
+            .order_by(SheetSnapshot.id)
+        ).all()
+        caps = [r[1] for r in snap_rows if r[1] is not None]
+        snapshot_captured_at = max(caps) if caps else None
+        joined_hashes = "|".join(f"{r[0]}:{r[2]}" for r in snap_rows)
+        if joined_hashes:
+            snap_hash_tag = hashlib.sha256(joined_hashes.encode("utf-8")).hexdigest()[:12]
+
+    max_cust_ts = db.execute(select(func.max(Customer.updated_at))).scalar_one_or_none()
+    max_inv_ts = db.execute(select(func.max(Invitation.updated_at))).scalar_one_or_none()
+    max_ev_ts = db.execute(select(func.max(Event.updated_at))).scalar_one_or_none()
+    op_us = max(
+        _to_epoch_us(last_synced_at),
+        _to_epoch_us(snapshot_captured_at),
+        _to_epoch_us(max_cust_ts),
+        _to_epoch_us(max_inv_ts),
+        _to_epoch_us(max_ev_ts),
     )
+
     errored = next((s for s in active_sources if s.last_sync_status in {"error", "partial_error"} or s.last_error_message), None)
     last_sync_status = (
         errored.last_sync_status
@@ -2776,15 +2825,19 @@ def get_live_sync_revision(db: Session) -> Dict[str, Any]:
         else ("synced" if any(s.last_sync_status == "synced" for s in active_sources) else (active_sources[0].last_sync_status if active_sources else None))
     )
     last_error_message = errored.last_error_message if errored is not None else None
-    run_id = latest_run.id if latest_run else 0
-    audit_id = int(latest_audit[0]) if latest_audit else 0
-    revision = f"r{run_id}-s{snapshot_rev}-a{audit_id}"
+    status_sig = f"{last_sync_status or 'none'}|{last_error_message or ''}"
+    status_digest = hashlib.sha256(status_sig.encode("utf-8")).hexdigest()[:8]
+
+    revision = f"s{snapshot_rev}-h{snap_hash_tag}-t{op_us}-src{len(active_sources)}-{status_digest}"
     return {
         "revision": revision,
         "snapshot_revision": snapshot_rev,
         "snapshot_captured_at": snapshot_captured_at,
         "active_sources_count": len(active_sources),
         "last_synced_at": last_synced_at,
+        "last_checked_at": last_checked_at,
+        "last_webhook_at": last_webhook_at,
+        "webhook_event_count": webhook_event_count,
         "last_run_status": latest_run.status if latest_run else None,
         "last_run_type": latest_run.run_type if latest_run else None,
         "last_sync_status": last_sync_status,
@@ -2825,6 +2878,8 @@ def get_published_worksheet_snapshot(
             "content_hash": None,
             "captured_at": None,
             "last_synced_at": source.last_synced_at if source else None,
+            "last_checked_at": source.last_checked_at if source else None,
+            "last_webhook_at": source.last_webhook_at if source else None,
             "last_sync_status": source.last_sync_status if source else None,
             "last_error_message": source.last_error_message if source else None,
             "section_a_present": False,
@@ -2854,6 +2909,8 @@ def get_published_worksheet_snapshot(
             "content_hash": None,
             "captured_at": None,
             "last_synced_at": source.last_synced_at,
+            "last_checked_at": source.last_checked_at,
+            "last_webhook_at": source.last_webhook_at,
             "last_sync_status": source.last_sync_status,
             "last_error_message": source.last_error_message,
             "section_a_present": False,
@@ -2909,6 +2966,8 @@ def get_published_worksheet_snapshot(
         "content_hash": snap.content_hash,
         "captured_at": snap.captured_at,
         "last_synced_at": source.last_synced_at,
+        "last_checked_at": source.last_checked_at,
+        "last_webhook_at": source.last_webhook_at,
         "last_sync_status": source.last_sync_status,
         "last_error_message": source.last_error_message,
         "section_a_present": bool(sa.get("present")),
@@ -2923,19 +2982,324 @@ def get_published_worksheet_snapshot(
     }
 
 
+_NEGATIVE_DATE_ENTRIES = {
+    "no",
+    "n",
+    "nil",
+    "none",
+    "n/a",
+    "na",
+    "-",
+    "--",
+    "not invited",
+    "not attending",
+    "declined",
+    "cancelled",
+    "canceled",
+    "0",
+    "false",
+}
+
+
+def _identify_section_b_column_roles(ordered_columns: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+    """
+    Positionally map Section B columns to semantic roles so duplicated headers like
+    Column L ('M/A/E ...') and Column N ('M/A/E ...') are cleanly bound to Feb 6th vs Feb 7th.
+    """
+    roles: Dict[str, Optional[str]] = {
+        "cust_id": None,
+        "customer_name": None,
+        "mobile_number": None,
+        "customer_category": None,
+        "source": None,
+        "inviter_name": None,
+        "gold_weight": None,
+        "diamond_cts": None,
+        "silver_weight": None,
+        "feb6": None,
+        "feb6_session": None,
+        "feb7": None,
+        "feb7_session": None,
+    }
+    last_date_role: Optional[str] = None
+
+    for col in ordered_columns:
+        ltr = str(col.get("column_letter") or "").strip()
+        if not ltr:
+            continue
+        hdr = re.sub(r"\s+", " ", str(col.get("header") or "").strip().lower())
+
+        if not roles["cust_id"] and (
+            "cust id" in hdr or "customer id" in hdr or "client code" in hdr or hdr == "id"
+        ):
+            roles["cust_id"] = ltr
+        elif not roles["inviter_name"] and (
+            "invite person" in hdr or "invited by" in hdr or "inviter" in hdr or "staff" in hdr or "employee" in hdr
+        ):
+            roles["inviter_name"] = ltr
+        elif not roles["customer_name"] and (
+            "customers name" in hdr or "customer name" in hdr or "guest full name" in hdr or "guest name" in hdr or "name" in hdr
+        ):
+            roles["customer_name"] = ltr
+        elif not roles["mobile_number"] and ("mobile" in hdr or "phone" in hdr or "contact" in hdr):
+            roles["mobile_number"] = ltr
+        elif not roles["customer_category"] and ("category" in hdr or "segment" in hdr or "tier" in hdr):
+            roles["customer_category"] = ltr
+        elif not roles["source"] and hdr in {"source", "branch", "source / branch"}:
+            roles["source"] = ltr
+        elif not roles["gold_weight"] and "gold" in hdr:
+            roles["gold_weight"] = ltr
+        elif not roles["diamond_cts"] and "diamond" in hdr:
+            roles["diamond_cts"] = ltr
+        elif not roles["silver_weight"] and "silver" in hdr:
+            roles["silver_weight"] = ltr
+        elif "m/a/e" in hdr or "morning/afternoon/evening" in hdr or "session" in hdr or "slot" in hdr:
+            if "feb 6" in hdr or "feb6" in hdr or "day 1" in hdr:
+                roles["feb6_session"] = ltr
+            elif "feb 7" in hdr or "feb7" in hdr or "day 2" in hdr:
+                roles["feb7_session"] = ltr
+            elif last_date_role == "feb6" and not roles["feb6_session"]:
+                roles["feb6_session"] = ltr
+            elif last_date_role == "feb7" and not roles["feb7_session"]:
+                roles["feb7_session"] = ltr
+            elif not roles["feb6_session"]:
+                roles["feb6_session"] = ltr
+            elif not roles["feb7_session"]:
+                roles["feb7_session"] = ltr
+        elif not roles["feb6"] and ("feb 6" in hdr or "feb6" in hdr or "february 6" in hdr or "day 1" in hdr):
+            roles["feb6"] = ltr
+            last_date_role = "feb6"
+        elif not roles["feb7"] and ("feb 7" in hdr or "feb7" in hdr or "february 7" in hdr or "day 2" in hdr):
+            roles["feb7"] = ltr
+            last_date_role = "feb7"
+
+    return roles
+
+
+def _row_cell_text(row_cells: Dict[str, Dict[str, Any]], col_letter: Optional[str]) -> Optional[str]:
+    if not col_letter:
+        return None
+    cell = row_cells.get(col_letter)
+    if not cell:
+        return None
+    disp = _normalize_cell_str(cell.get("display_value"))
+    if disp is not None:
+        return disp
+    return _normalize_cell_str(cell.get("value"))
+
+
+def _row_cell_decimal(row_cells: Dict[str, Dict[str, Any]], col_letter: Optional[str]) -> Decimal:
+    if not col_letter:
+        return Decimal("0.000")
+    cell = row_cells.get(col_letter)
+    if not cell:
+        return Decimal("0.000")
+    for candidate in (cell.get("value"), cell.get("display_value")):
+        if candidate is None or str(candidate).strip() == "":
+            continue
+        cleaned = re.sub(r"[,\s]", "", str(candidate))
+        try:
+            return Decimal(cleaned)
+        except InvalidOperation:
+            continue
+    return Decimal("0.000")
+
+
+def _normalize_session_info(raw_val: Optional[str]) -> Optional[Tuple[str, str]]:
+    txt = _normalize_cell_str(raw_val)
+    if not txt:
+        return None
+    low = txt.lower()
+    if low in {"-", "--", "na", "n/a", "nil", "none"}:
+        return None
+    if low in {"m", "morning", "morn", "am"}:
+        return ("M", "Morning")
+    if low in {"a", "afternoon", "aft", "noon", "pm"}:
+        return ("A", "Afternoon")
+    if low in {"e", "evening", "eve"}:
+        return ("E", "Evening")
+    return (txt.upper(), txt)
+
+
+def _is_active_date_entry(date_text: Optional[str], session_text: Optional[str]) -> bool:
+    if _normalize_session_info(session_text) is not None:
+        return True
+    txt = _normalize_cell_str(date_text)
+    if not txt:
+        return False
+    return txt.lower() not in _NEGATIVE_DATE_ENTRIES
+
+
+def _compute_section_b_analytics(
+    rows_by_num: Dict[int, Dict[str, Dict[str, Any]]],
+    roles: Dict[str, Optional[str]],
+) -> Dict[str, Any]:
+    total_customers = 0
+    gold_sum = Decimal("0.000")
+    diamond_sum = Decimal("0.000")
+    silver_sum = Decimal("0.000")
+    feb6_count = 0
+    feb7_count = 0
+
+    cat_buckets: Dict[str, Dict[str, Any]] = {}
+    src_buckets: Dict[str, Dict[str, Any]] = {}
+    session_order_base = [("M", "Morning"), ("A", "Afternoon"), ("E", "Evening")]
+    sess_counts: Dict[str, Dict[str, Any]] = {
+        k: {"key": k, "label": lbl, "feb6_count": 0, "feb7_count": 0, "total_count": 0}
+        for k, lbl in session_order_base
+    }
+
+    for r_num in sorted(rows_by_num):
+        rc = rows_by_num[r_num]
+        if not rc:
+            continue
+        total_customers += 1
+        g = _row_cell_decimal(rc, roles.get("gold_weight"))
+        d = _row_cell_decimal(rc, roles.get("diamond_cts"))
+        s = _row_cell_decimal(rc, roles.get("silver_weight"))
+        gold_sum += g
+        diamond_sum += d
+        silver_sum += s
+
+        cat_raw = _row_cell_text(rc, roles.get("customer_category"))
+        cat_label = cat_raw or "Uncategorized"
+        cat_key = cat_raw.lower() if cat_raw else "__uncategorized__"
+        cb = cat_buckets.setdefault(
+            cat_key,
+            {
+                "key": cat_key,
+                "label": cat_label,
+                "count": 0,
+                "gold_weight": Decimal("0.000"),
+                "diamond_cts": Decimal("0.000"),
+                "silver_weight": Decimal("0.000"),
+            },
+        )
+        cb["count"] += 1
+        cb["gold_weight"] += g
+        cb["diamond_cts"] += d
+        cb["silver_weight"] += s
+
+        src_raw = _row_cell_text(rc, roles.get("source"))
+        src_canon = _normalize_source(src_raw) if src_raw else None
+        src_label = src_canon or "Unspecified"
+        src_key = src_label.lower() if src_canon else "__unspecified__"
+        sb = src_buckets.setdefault(
+            src_key,
+            {
+                "key": src_key,
+                "label": src_label,
+                "count": 0,
+                "gold_weight": Decimal("0.000"),
+                "diamond_cts": Decimal("0.000"),
+                "silver_weight": Decimal("0.000"),
+            },
+        )
+        sb["count"] += 1
+        sb["gold_weight"] += g
+        sb["diamond_cts"] += d
+        sb["silver_weight"] += s
+
+        f6_text = _row_cell_text(rc, roles.get("feb6"))
+        f6_sess_text = _row_cell_text(rc, roles.get("feb6_session"))
+        f6_sess = _normalize_session_info(f6_sess_text)
+        if _is_active_date_entry(f6_text, f6_sess_text):
+            feb6_count += 1
+        if f6_sess is not None:
+            sk, slbl = f6_sess
+            entry = sess_counts.setdefault(
+                sk, {"key": sk, "label": slbl, "feb6_count": 0, "feb7_count": 0, "total_count": 0}
+            )
+            entry["feb6_count"] += 1
+            entry["total_count"] += 1
+
+        f7_text = _row_cell_text(rc, roles.get("feb7"))
+        f7_sess_text = _row_cell_text(rc, roles.get("feb7_session"))
+        f7_sess = _normalize_session_info(f7_sess_text)
+        if _is_active_date_entry(f7_text, f7_sess_text):
+            feb7_count += 1
+        if f7_sess is not None:
+            sk, slbl = f7_sess
+            entry = sess_counts.setdefault(
+                sk, {"key": sk, "label": slbl, "feb6_count": 0, "feb7_count": 0, "total_count": 0}
+            )
+            entry["feb7_count"] += 1
+            entry["total_count"] += 1
+
+    def _serialize_buckets(bucket_map: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+        ordered = sorted(bucket_map.values(), key=lambda x: (-x["count"], x["label"].lower()))
+        return [
+            {
+                "key": b["key"],
+                "label": b["label"],
+                "count": b["count"],
+                "gold_weight": round(float(b["gold_weight"]), 3),
+                "diamond_cts": round(float(b["diamond_cts"]), 3),
+                "silver_weight": round(float(b["silver_weight"]), 3),
+            }
+            for b in ordered
+        ]
+
+    ordered_sessions = list(sess_counts.values())
+    if total_customers == 0:
+        session_distribution: List[Dict[str, Any]] = []
+        date_distribution: List[Dict[str, Any]] = []
+    else:
+        session_distribution = ordered_sessions
+        date_distribution = [
+            {
+                "key": "feb6",
+                "label": "Feb 6th",
+                "count": feb6_count,
+                "sessions": [
+                    {"key": s["key"], "label": s["label"], "count": s["feb6_count"]}
+                    for s in ordered_sessions
+                    if s["feb6_count"] > 0 or s["key"] in {"M", "A", "E"}
+                ],
+            },
+            {
+                "key": "feb7",
+                "label": "Feb 7th",
+                "count": feb7_count,
+                "sessions": [
+                    {"key": s["key"], "label": s["label"], "count": s["feb7_count"]}
+                    for s in ordered_sessions
+                    if s["feb7_count"] > 0 or s["key"] in {"M", "A", "E"}
+                ],
+            },
+        ]
+
+    return {
+        "total_customers": total_customers,
+        "total_gold_weight": round(float(gold_sum), 3),
+        "total_diamond_cts": round(float(diamond_sum), 3),
+        "total_silver_weight": round(float(silver_sum), 3),
+        "feb6_count": feb6_count,
+        "feb7_count": feb7_count,
+        "category_distribution": _serialize_buckets(cat_buckets),
+        "source_distribution": _serialize_buckets(src_buckets),
+        "date_distribution": date_distribution,
+        "session_distribution": session_distribution,
+    }
+
+
 def get_published_section_b_rows(
     db: Session,
     *,
     source_id: Optional[int] = None,
     search: Optional[str] = None,
     source_filter: Optional[str] = None,
+    category_filter: Optional[str] = None,
+    event_date_filter: Optional[str] = None,
+    session_filter: Optional[str] = None,
     page: int = 1,
     page_size: int = 50,
     unpaginated: bool = False,
 ) -> Dict[str, Any]:
     """
     Serve the exact Section B customer table (headers, dynamic columns, row numbers, cells,
-    formulas, literal 0 vs cleared blanks) directly from the published worksheet snapshot.
+    formulas, literal 0 vs cleared blanks), positional column roles, faceted filters,
+    and real-time aggregated Customer Analytics directly from the published worksheet snapshot.
     """
     snap = get_published_worksheet_snapshot(db, source_id=source_id, include_cells=False)
     sb_meta = snap.get("section_b_meta") or {}
@@ -2943,6 +3307,7 @@ def get_published_section_b_rows(
     header_row = sb_meta.get("header_row")
     data_start_row = sb_meta.get("data_start_row")
     section_b_title = sb_meta.get("title")
+    roles = _identify_section_b_column_roles(columns)
 
     if not snap.get("has_snapshot") or not snap.get("snapshot_id"):
         return {
@@ -2955,13 +3320,18 @@ def get_published_section_b_rows(
             "used_range": None,
             "captured_at": None,
             "last_synced_at": snap.get("last_synced_at"),
+            "last_checked_at": snap.get("last_checked_at"),
+            "last_webhook_at": snap.get("last_webhook_at"),
             "last_sync_status": snap.get("last_sync_status"),
             "last_error_message": snap.get("last_error_message"),
             "section_b_title": section_b_title,
             "header_row": header_row,
             "data_start_row": data_start_row,
             "columns": columns,
+            "column_roles": roles,
             "source_options": [],
+            "category_options": [],
+            "analytics": _compute_section_b_analytics({}, roles),
             "items": [],
             "total": 0,
             "page": page,
@@ -3011,16 +3381,11 @@ def get_published_section_b_rows(
             }
 
     ordered_columns = sorted(extra_cols_by_letter.values(), key=lambda col: int(col.get("column_index") or 0))
+    roles = _identify_section_b_column_roles(ordered_columns)
+    source_col_letter = roles.get("source")
+    cat_col_letter = roles.get("customer_category")
 
-    # Identify the worksheet's Source column letter dynamically from Section B headers
-    source_col_letter: Optional[str] = None
-    for col in ordered_columns:
-        hdr_lower = str(col.get("header") or "").strip().lower()
-        if hdr_lower in {"source", "branch", "source / branch"}:
-            source_col_letter = col["column_letter"]
-            break
-
-    # Build source filter options strictly from what exists in the worksheet snapshot
+    # Build source & category options strictly from what exists in the worksheet snapshot
     seen_sources: List[str] = []
     seen_sources_lower: set[str] = set()
     for sa_row in snap.get("section_a_rows") or []:
@@ -3030,16 +3395,30 @@ def get_published_section_b_rows(
             seen_sources.append(lbl)
     if source_col_letter:
         for r_num in sorted(rows_by_num):
-            cell = rows_by_num[r_num].get(source_col_letter)
-            lbl = _normalize_cell_str(cell.get("display_value") if cell else None)
+            lbl = _row_cell_text(rows_by_num[r_num], source_col_letter)
             canon = _normalize_source(lbl)
             if canon and canon.lower() not in seen_sources_lower:
                 seen_sources_lower.add(canon.lower())
                 seen_sources.append(canon)
 
+    seen_categories: List[str] = []
+    seen_categories_lower: set[str] = set()
+    if cat_col_letter:
+        for r_num in sorted(rows_by_num):
+            cat_val = _row_cell_text(rows_by_num[r_num], cat_col_letter)
+            if cat_val and cat_val.lower() not in seen_categories_lower:
+                seen_categories_lower.add(cat_val.lower())
+                seen_categories.append(cat_val)
+
+    analytics = _compute_section_b_analytics(rows_by_num, roles)
+
     q_lower = (search or "").strip().lower()
     src_filter_lower = (source_filter or "").strip().lower()
     src_filter_canon = (_normalize_source(source_filter) or "").lower() if src_filter_lower else ""
+    cat_filter_lower = (category_filter or "").strip().lower()
+    date_filter_lower = (event_date_filter or "").strip().lower()
+    sess_filter_norm = _normalize_session_info(session_filter)
+    sess_filter_key = sess_filter_norm[0].lower() if sess_filter_norm else ""
 
     matched_row_nums: List[int] = []
     for r_num in sorted(rows_by_num):
@@ -3047,12 +3426,52 @@ def get_published_section_b_rows(
         if not row_cells:
             continue
         if src_filter_lower:
-            if not source_col_letter:
+            raw_src = _row_cell_text(row_cells, source_col_letter) or ""
+            canon_src = (_normalize_source(raw_src) or "").lower() if raw_src else ""
+            if src_filter_lower == "__unspecified__":
+                if canon_src or raw_src:
+                    continue
+            else:
+                if not source_col_letter:
+                    continue
+                if raw_src.lower() != src_filter_lower and canon_src != src_filter_canon:
+                    continue
+        if cat_filter_lower:
+            raw_cat = _row_cell_text(row_cells, cat_col_letter) or ""
+            if cat_filter_lower in {"__uncategorized__", "uncategorized"}:
+                if raw_cat:
+                    continue
+            elif raw_cat.lower() != cat_filter_lower:
                 continue
-            raw_src = _normalize_cell_str((row_cells.get(source_col_letter) or {}).get("display_value")) or ""
-            canon_src = (_normalize_source(raw_src) or "").lower()
-            if raw_src.lower() != src_filter_lower and canon_src != src_filter_canon:
+
+        f6_text = _row_cell_text(row_cells, roles.get("feb6"))
+        f6_sess_text = _row_cell_text(row_cells, roles.get("feb6_session"))
+        f7_text = _row_cell_text(row_cells, roles.get("feb7"))
+        f7_sess_text = _row_cell_text(row_cells, roles.get("feb7_session"))
+        f6_active = _is_active_date_entry(f6_text, f6_sess_text)
+        f7_active = _is_active_date_entry(f7_text, f7_sess_text)
+
+        if date_filter_lower == "feb6" and not f6_active:
+            continue
+        if date_filter_lower == "feb7" and not f7_active:
+            continue
+        if date_filter_lower == "both" and not (f6_active and f7_active):
+            continue
+
+        if sess_filter_key:
+            f6_s = _normalize_session_info(f6_sess_text)
+            f7_s = _normalize_session_info(f7_sess_text)
+            f6_match = f6_s is not None and f6_s[0].lower() == sess_filter_key
+            f7_match = f7_s is not None and f7_s[0].lower() == sess_filter_key
+            if date_filter_lower == "feb6":
+                if not f6_match:
+                    continue
+            elif date_filter_lower == "feb7":
+                if not f7_match:
+                    continue
+            elif not (f6_match or f7_match):
                 continue
+
         if q_lower:
             haystack_hit = any(
                 q_lower in str(cell.get("display_value") or cell.get("value") or "").lower()
@@ -3086,13 +3505,18 @@ def get_published_section_b_rows(
         "used_range": snap.get("used_range"),
         "captured_at": snap.get("captured_at"),
         "last_synced_at": snap.get("last_synced_at"),
+        "last_checked_at": snap.get("last_checked_at"),
+        "last_webhook_at": snap.get("last_webhook_at"),
         "last_sync_status": snap.get("last_sync_status"),
         "last_error_message": snap.get("last_error_message"),
         "section_b_title": section_b_title,
         "header_row": header_row,
         "data_start_row": data_start_row,
         "columns": ordered_columns,
+        "column_roles": roles,
         "source_options": seen_sources,
+        "category_options": seen_categories,
+        "analytics": analytics,
         "items": items,
         "total": total,
         "page": page,

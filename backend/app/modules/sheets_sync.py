@@ -51,6 +51,19 @@ from app.services.google_sheets_sync_service import (
 router = APIRouter(prefix="/sheets-sync", tags=["Google Sheets Sync"])
 
 
+def _etag_matches(if_none_match: Optional[str], current_etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target_norm = current_etag.strip().removeprefix("W/").strip().strip('"')
+    for candidate in if_none_match.split(","):
+        cleaned = candidate.strip()
+        if cleaned == "*":
+            return True
+        if cleaned.removeprefix("W/").strip().strip('"') == target_norm:
+            return True
+    return False
+
+
 def _verify_webhook_auth(
     raw_body: bytes,
     x_hna_webhook_secret: Optional[str],
@@ -136,13 +149,15 @@ def get_sync_status(
         "managed_worksheet": (cfg.HNA_GOOGLE_WORKSHEET or "").strip() or None,
         "managed_header_row": int(cfg.HNA_GOOGLE_HEADER_ROW or 23),
         "reconcile_interval_seconds": cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS,
-        "poll_interval_seconds": max(10, min(15, int(cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS))),
+        "poll_interval_seconds": max(5, min(10, int(cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS))),
         "sources": [SheetSyncSourceOut.model_validate(s) for s in sources],
     }
 
 
 @router.get("/live-revision", response_model=LiveSyncRevisionOut)
 def live_revision(
+    response: Response,
+    if_none_match: Optional[str] = Header(None),
     current: CurrentUserContext = Depends(
         require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
     ),
@@ -150,10 +165,19 @@ def live_revision(
 ):
     cfg = get_settings()
     rev = get_live_sync_revision(db)
+    etag = f'"{rev["revision"]}"'
+    cache_hdrs = {
+        "ETag": etag,
+        "Cache-Control": "no-cache, private, must-revalidate",
+    }
+    if _etag_matches(if_none_match, etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=cache_hdrs)
+    for hdr_k, hdr_v in cache_hdrs.items():
+        response.headers[hdr_k] = hdr_v
     return LiveSyncRevisionOut(
         **rev,
         sync_enabled=bool(cfg.GOOGLE_SHEETS_SYNC_ENABLED),
-        poll_interval_seconds=max(10, min(15, int(cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS))),
+        poll_interval_seconds=max(5, min(10, int(cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS))),
     )
 
 
@@ -175,6 +199,9 @@ def get_published_section_b(
     source_id: Optional[int] = Query(None),
     search: Optional[str] = Query(None),
     source: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+    event_date: Optional[str] = Query(None),
+    session: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
     export: Optional[str] = Query(None, pattern="^(csv|xlsx)$"),
@@ -189,6 +216,9 @@ def get_published_section_b(
             source_id=source_id,
             search=search,
             source_filter=source,
+            category_filter=category,
+            event_date_filter=event_date,
+            session_filter=session,
             page=1,
             page_size=page_size,
             unpaginated=True,
@@ -235,6 +265,9 @@ def get_published_section_b(
         source_id=source_id,
         search=search,
         source_filter=source,
+        category_filter=category,
+        event_date_filter=event_date,
+        session_filter=session,
         page=page,
         page_size=page_size,
         unpaginated=False,

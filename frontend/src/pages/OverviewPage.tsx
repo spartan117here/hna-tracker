@@ -281,9 +281,7 @@ export const OverviewPage: React.FC = () => {
         title={snapshot?.section_a_title || "Invite progress by source"}
         subtitle={
           snapshot
-            ? `Live Section A snapshot from ${snapshot.worksheet_name || "Guest Tracker"} · Revision #${snapshot.revision_number}${
-                snapshot.used_range ? ` (${snapshot.used_range})` : ""
-              }`
+            ? `Live summary mirrored from ${snapshot.worksheet_name || "Guest Tracker"}`
             : "Awaiting initial full-worksheet snapshot synchronization"
         }
         actions={<span className="text-[11px] font-medium text-gold-700 sm:hidden">Swipe table →</span>}

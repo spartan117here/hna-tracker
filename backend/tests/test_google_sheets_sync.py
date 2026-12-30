@@ -103,6 +103,7 @@ def sheets_env(monkeypatch):
     monkeypatch.setenv("HNA_GOOGLE_SPREADSHEET_ID", "")
     monkeypatch.setenv("HNA_GOOGLE_WORKSHEET", "Guest Tracker")
     monkeypatch.setenv("HNA_GOOGLE_HEADER_ROW", "23")
+    monkeypatch.setenv("GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS", "8")
     get_settings.cache_clear()
     yield "super-secret-webhook-test-token-123"
     set_google_sheets_client_override(None)
@@ -1234,7 +1235,8 @@ def test_backend_managed_config_locks_frontend_endpoints_validates_startup_and_p
     assert st_resp.json()["sources"] == []
     rev_resp = client.get("/api/v1/sheets-sync/live-revision", headers=user_hdrs)
     assert rev_resp.status_code == 200
-    assert rev_resp.json()["poll_interval_seconds"] == 15
+    assert rev_resp.json()["poll_interval_seconds"] == 8
+    assert "ETag" in rev_resp.headers
 
     # 2. Seed existing persisted source matching HNA_GOOGLE_* env vars
     ss_id = "1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM"
@@ -1279,6 +1281,7 @@ def test_backend_managed_config_locks_frontend_endpoints_validates_startup_and_p
     monkeypatch.setenv("HNA_GOOGLE_SPREADSHEET_ID", ss_id)
     monkeypatch.setenv("HNA_GOOGLE_WORKSHEET", "Guest Tracker")
     monkeypatch.setenv("HNA_GOOGLE_HEADER_ROW", "23")
+    monkeypatch.setenv("GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS", "8")
     get_settings.cache_clear()
     val = validate_managed_sheets_config(db_session)
     assert val["validated"] is True
@@ -1802,6 +1805,273 @@ def test_section_a_and_b_dynamic_columns_header_renames_and_section_b_endpoint(
     assert "Client Code,Guest Full Name" in csv_resp.text
     assert "City" in csv_resp.text
     assert client.get("/api/v1/sheets-sync/section-b?export=xlsx", headers=hdrs).status_code == 200
+
+
+def test_etag_304_no_change_timestamps_and_analytics_positional_sessions(
+    client, db_session, sheets_env
+):
+    secret = sheets_env
+    hdrs = auth_headers(client)
+    ops_hdrs = ops_headers(client, secret)
+    ss_id = "1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM"
+
+    chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
+    db_session.add(
+        Employee(
+            employee_code="EMP-ANL-1",
+            employee_name="Meera Krishnan",
+            normalized_name="meera krishnan",
+            current_branch_id=chromepet.id,
+            is_active=True,
+        )
+    )
+    db_session.commit()
+
+    # Start with zero customer rows in Section B to verify graceful empty analytics state
+    empty_grids = _full_psm_worksheet_grids(
+        [["Chromepet", 300, 0, 0, 0, 0], ["Padi", 300, 0, 0, 0, 0]],
+        section_a_totals_unformatted=["Total", 600, 0, 0, 0, 0],
+        section_a_totals_formulas=["Total", 600, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"],
+        section_b_rows=[],
+    )
+    fake = FakeGoogleSheetsClient({
+        ss_id: {
+            "title": "PSM HNI Invite Tracker",
+            "sheets": {"Guest Tracker": empty_grids["unformatted"]},
+            "formulas": {"Guest Tracker": empty_grids["formulas"]},
+        }
+    })
+    set_google_sheets_client_override(fake)
+
+    insp = client.post(
+        "/api/v1/sheets-sync/inspect",
+        headers=ops_hdrs,
+        json={"spreadsheet_id": ss_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"},
+    ).json()
+    src = client.post(
+        "/api/v1/sheets-sync/sources",
+        headers=ops_hdrs,
+        json={
+            "name": "PSM Analytics Test",
+            "spreadsheet_id": ss_id,
+            "worksheet_name": "Guest Tracker",
+            "entity_type": "guest_tracker",
+            "header_row_index": 23,
+            "data_start_row": 24,
+            "column_mapping": insp["suggested_mapping"],
+        },
+    ).json()
+    sid = src["id"]
+    assert client.post(f"/api/v1/sheets-sync/sources/{sid}/initial-preview", headers=ops_hdrs).status_code == 200
+    assert client.post(f"/api/v1/sheets-sync/sources/{sid}/initial-approve", headers=ops_hdrs).status_code == 200
+
+    # Verify zero-customer analytics payload is explicit & non-fabricated
+    sb_empty = client.get("/api/v1/sheets-sync/section-b", headers=hdrs).json()
+    assert sb_empty["total"] == 0
+    assert sb_empty["analytics"]["total_customers"] == 0
+    assert sb_empty["analytics"]["category_distribution"] == []
+    assert sb_empty["analytics"]["source_distribution"] == []
+    assert sb_empty["analytics"]["date_distribution"] == []
+    assert sb_empty["column_roles"]["feb6"] == "K"
+    assert sb_empty["column_roles"]["feb6_session"] == "L"
+    assert sb_empty["column_roles"]["feb7"] == "M"
+    assert sb_empty["column_roles"]["feb7_session"] == "N"
+
+    # 1. Verify ETag + 304 behavior AND that logins (AuditLog writes) do NOT bust data revision
+    rev_r1 = client.get("/api/v1/sheets-sync/live-revision", headers=hdrs)
+    assert rev_r1.status_code == 200
+    etag1 = rev_r1.headers.get("ETag")
+    assert etag1
+    assert "no-cache" in (rev_r1.headers.get("Cache-Control") or "")
+    body1 = rev_r1.json()
+    assert body1["poll_interval_seconds"] == 8
+    initial_synced_at = body1["last_synced_at"]
+    assert initial_synced_at is not None
+
+    # Login creates AuditLog rows — data revision and ETag must stay identical!
+    login_r = client.post("/api/v1/auth/login", json={"username": "HNA_TRACKER", "password": "HNA_1234"})
+    assert login_r.status_code == 200
+    rev_r2 = client.get("/api/v1/sheets-sync/live-revision", headers={**hdrs, "If-None-Match": etag1})
+    assert rev_r2.status_code == 304
+    rev_r2_full = client.get("/api/v1/sheets-sync/live-revision", headers=hdrs)
+    assert rev_r2_full.json()["revision"] == body1["revision"]
+
+    # 2. No-change scheduler reconciliation updates last_checked_at, NOT last_synced_at or ETag!
+    import time
+    time.sleep(0.02)
+    rec_noop = client.post("/api/v1/sheets-sync/reconcile-scheduled", headers={"X-HNA-Webhook-Secret": secret}, json={})
+    assert rec_noop.status_code == 200
+    rev_r3_304 = client.get("/api/v1/sheets-sync/live-revision", headers={**hdrs, "If-None-Match": etag1})
+    assert rev_r3_304.status_code == 304
+    rev_r3 = client.get("/api/v1/sheets-sync/live-revision", headers=hdrs).json()
+    assert rev_r3["last_synced_at"] == initial_synced_at
+    assert rev_r3["last_checked_at"] != initial_synced_at
+
+    # 3. Genuine Section A webhook updates last_synced_at, last_webhook_at, webhook_event_count, and busts ETag
+    time.sleep(0.02)
+    sa_edit_grids = _full_psm_worksheet_grids(
+        [["Chromepet", 700, 12, 5, 250.5, 3.25], ["Padi", 300, 0, 0, 0, 0]],
+        section_a_totals_unformatted=["Total", 1000, 12, 5, 250.5, 3.25],
+        section_a_totals_formulas=["Total", 1000, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"],
+        section_b_rows=[
+            ["ANL-001", "Lakshmi Narayanan", "9840100001", "VIP HNI", "Chromepet", "Meera Krishnan", "125.500", "2.250", "10.000", "Confirmed", "Morning", "", ""],
+            ["ANL-002", "Rajeshwari S", "9840100002", "New HNI", "Padi", "Meera Krishnan", "80.000", "0", "25.500", "Attended", "Evening", "Invited", "Afternoon"],
+            ["ANL-003", "Vikramaditya R", "9840100003", "VIP HNI", "Chromepet", "Meera Krishnan", "45.000", "1.000", "0", "", "", "Confirmed", "Evening"],
+        ],
+    )
+    fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = sa_edit_grids["unformatted"]
+    fake.spreadsheets[ss_id]["formulas"]["Guest Tracker"] = sa_edit_grids["formulas"]
+
+    wh_payload = {
+        "spreadsheet_id": ss_id,
+        "worksheet_name": "Guest Tracker",
+        "trigger_type": "section_a_edit",
+        "delivery_id": "wh-sa-c7-700",
+        "edited_range": "C7",
+        "edited_rows": [],
+        "reconcile_recommended": True,
+    }
+    raw_wh = json.dumps(wh_payload).encode("utf-8")
+    sig_wh = "sha256=" + hmac.new(secret.encode("utf-8"), raw_wh, hashlib.sha256).hexdigest()
+    wh_resp = client.post(
+        "/api/v1/sheets-sync/webhook",
+        headers={"X-HNA-Webhook-Signature": sig_wh, "Content-Type": "application/json"},
+        content=raw_wh,
+    )
+    assert wh_resp.status_code == 200, wh_resp.text
+    assert wh_resp.json()["snapshot_revision"] == 2
+
+    # Previous ETag must no longer yield 304 -> returns 200 with updated timestamps
+    rev_r4 = client.get("/api/v1/sheets-sync/live-revision", headers={**hdrs, "If-None-Match": etag1})
+    assert rev_r4.status_code == 200
+    body4 = rev_r4.json()
+    assert rev_r4.headers.get("ETag") != etag1
+    assert body4["snapshot_revision"] == 2
+    assert body4["webhook_event_count"] == 1
+    assert body4["last_webhook_at"] is not None
+    assert body4["last_synced_at"] != initial_synced_at
+
+    # Verify apps_script_webhook run is recorded in SheetSyncRun
+    runs = client.get(f"/api/v1/sheets-sync/sources/{sid}/runs", headers=ops_hdrs).json()
+    assert any(r["trigger_source"] == "apps_script_webhook" and r["status"] == "completed" for r in runs)
+
+    # 4. Verify Section B Customer Analytics, Column L vs Column N separation, and drill-down filters
+    sb = client.get("/api/v1/sheets-sync/section-b", headers=hdrs).json()
+    assert sb["total"] == 3
+    anl = sb["analytics"]
+    assert anl["total_customers"] == 3
+    assert anl["total_gold_weight"] == 250.5
+    assert anl["total_diamond_cts"] == 3.25
+    assert anl["total_silver_weight"] == 35.5
+    assert anl["feb6_count"] == 2  # ANL-001, ANL-002
+    assert anl["feb7_count"] == 2  # ANL-002, ANL-003
+
+    cat_map = {b["label"]: b["count"] for b in anl["category_distribution"]}
+    assert cat_map == {"VIP HNI": 2, "New HNI": 1}
+
+    src_map = {b["label"]: b["count"] for b in anl["source_distribution"]}
+    assert src_map == {"Chromepet": 2, "Padi": 1}
+
+    # Col L (Feb 6th M/A/E): 1 Morning, 0 Afternoon, 1 Evening
+    # Col N (Feb 7th M/A/E): 0 Morning, 1 Afternoon, 1 Evening
+    sess_map = {s["key"]: s for s in anl["session_distribution"]}
+    assert sess_map["M"]["feb6_count"] == 1 and sess_map["M"]["feb7_count"] == 0
+    assert sess_map["A"]["feb6_count"] == 0 and sess_map["A"]["feb7_count"] == 1
+    assert sess_map["E"]["feb6_count"] == 1 and sess_map["E"]["feb7_count"] == 1
+
+    # Drill-down queries filter strictly by Col L vs Col N!
+    f6_eve = client.get("/api/v1/sheets-sync/section-b?event_date=feb6&session=E", headers=hdrs).json()
+    assert f6_eve["total"] == 1
+    assert f6_eve["items"][0]["cells"]["B"]["display_value"] == "ANL-002"
+
+    f7_eve = client.get("/api/v1/sheets-sync/section-b?event_date=feb7&session=E", headers=hdrs).json()
+    assert f7_eve["total"] == 1
+    assert f7_eve["items"][0]["cells"]["B"]["display_value"] == "ANL-003"
+
+    vip_only = client.get("/api/v1/sheets-sync/section-b?category=VIP%20HNI", headers=hdrs).json()
+    assert vip_only["total"] == 2
+
+    # 5. Multi-row Section B paste webhook (trigger_type="paste") preserving literal 0 & updating analytics
+    paste_grids = _full_psm_worksheet_grids(
+        [["Chromepet", 700, 14, 6, 300.5, 4.25], ["Padi", 300, 0, 0, 0, 0]],
+        section_a_totals_unformatted=["Total", 1000, 14, 6, 300.5, 4.25],
+        section_a_totals_formulas=["Total", 1000, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"],
+        section_b_rows=[
+            ["ANL-001", "Lakshmi Narayanan", "9840100001", "VIP HNI", "Chromepet", "Meera Krishnan", "125.500", "2.250", "10.000", "Confirmed", "Morning", "", ""],
+            ["ANL-002", "Rajeshwari S", "9840100002", "New HNI", "Padi", "Meera Krishnan", "80.000", "0", "25.500", "Attended", "Evening", "Invited", "Afternoon"],
+            ["ANL-003", "Vikramaditya R", "9840100003", "VIP HNI", "Chromepet", "Meera Krishnan", "45.000", "1.000", "0", "", "", "Confirmed", "Evening"],
+            ["ANL-004", "Divya Prabha", "9840100004", "Ultra HNI", "Chromepet", "Meera Krishnan", "50.000", "1.000", "0", "Yes", "Morning", "Yes", "Morning"],
+            ["ANL-005", "Karthik Subramanian", "9840100005", "New HNI", "Padi", "Meera Krishnan", "0", "0", "15.000", "", "", "", ""],
+        ],
+    )
+    fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = paste_grids["unformatted"]
+    fake.spreadsheets[ss_id]["formulas"]["Guest Tracker"] = paste_grids["formulas"]
+
+    paste_payload = {
+        "spreadsheet_id": ss_id,
+        "worksheet_name": "Guest Tracker",
+        "trigger_type": "paste",
+        "delivery_id": "wh-secb-paste-27-28",
+        "edited_range": "B27:N28",
+        "edited_rows": [
+            {
+                "row_number": 27,
+                "values": {
+                    "B::Cust ID": "ANL-004",
+                    "C::Customers Name": "Divya Prabha",
+                    "D::Mobile number": "9840100004",
+                    "E::Cust Category": "Ultra HNI",
+                    "F::Source": "Chromepet",
+                    "G::Cust Invite person": "Meera Krishnan",
+                    "H::Gold -  Weight": 50,
+                    "I::Diamond - Cts": 1,
+                    "J::Silver - Weight": 0,
+                    "K::Feb 6th": "Yes",
+                    "L::M/A/E (Morning/Afternoon/Evening)": "Morning",
+                    "M::Feb 7th": "Yes",
+                    "N::M/A/E (Morning/Afternoon/Evening)": "Morning",
+                },
+            },
+            {
+                "row_number": 28,
+                "values": {
+                    "B::Cust ID": "ANL-005",
+                    "C::Customers Name": "Karthik Subramanian",
+                    "D::Mobile number": "9840100005",
+                    "E::Cust Category": "New HNI",
+                    "F::Source": "Padi",
+                    "G::Cust Invite person": "Meera Krishnan",
+                    "H::Gold -  Weight": 0,
+                    "I::Diamond - Cts": 0,
+                    "J::Silver - Weight": 15,
+                    "K::Feb 6th": "",
+                    "L::M/A/E (Morning/Afternoon/Evening)": "",
+                    "M::Feb 7th": "",
+                    "N::M/A/E (Morning/Afternoon/Evening)": "",
+                },
+            },
+        ],
+        "reconcile_recommended": True,
+    }
+    raw_paste = json.dumps(paste_payload).encode("utf-8")
+    sig_paste = "sha256=" + hmac.new(secret.encode("utf-8"), raw_paste, hashlib.sha256).hexdigest()
+    paste_resp = client.post(
+        "/api/v1/sheets-sync/webhook",
+        headers={"X-HNA-Webhook-Signature": sig_paste, "Content-Type": "application/json"},
+        content=raw_paste,
+    )
+    assert paste_resp.status_code == 200, paste_resp.text
+    assert paste_resp.json()["snapshot_revision"] == 3
+    sb_after_paste = client.get("/api/v1/sheets-sync/section-b", headers=hdrs).json()
+    assert sb_after_paste["analytics"]["total_customers"] == 5
+    assert sb_after_paste["analytics"]["total_gold_weight"] == 300.5
+    assert sb_after_paste["analytics"]["total_diamond_cts"] == 4.25
+    assert sb_after_paste["analytics"]["total_silver_weight"] == 50.5
+    # Verify literal 0 preserved for ANL-005 Gold & Diamond
+    anl5 = [item for item in sb_after_paste["items"] if item["cells"]["B"]["display_value"] == "ANL-005"][0]
+    assert anl5["cells"]["H"]["display_value"] == "0"
+
+
 
 
 

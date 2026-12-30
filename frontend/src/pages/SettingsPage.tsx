@@ -64,40 +64,33 @@ export const SettingsPage: React.FC = () => {
       />
 
       <div className="space-y-5 max-w-2xl">
-        {/* 1. Sync Infrastructure Health (Read-Only) */}
+        {/* 1. Google Sheets Live Mirror Status */}
         <Card
-          title="Google Sheets Sync Infrastructure"
-          subtitle="Read-only connection telemetry managed by backend environment configuration"
+          title="Google Sheets Sync Status"
+          subtitle="Automatic single-source-of-truth synchronization with Guest Tracker"
           actions={<RefreshCw className="w-4 h-4 text-gold-600" />}
         >
           {rev?.last_error_message && (
             <div className="mb-3">
-              <AlertBanner type="warning" title="Latest Background Sync Error">
+              <AlertBanner type="warning" title="Latest Sync Issue">
                 {rev.last_error_message}
               </AlertBanner>
             </div>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 p-3.5 rounded-md border border-slate-200">
             <div>
-              <span className="text-slate-400 block">Sync Status</span>
+              <span className="text-slate-400 block">Connection Health</span>
               <div className="mt-1">
                 <StatusBadge
-                  label={hasSyncError ? "Error" : rev?.sync_enabled ? "Active Mirror" : "Disabled"}
+                  label={hasSyncError ? "Sync Issue" : rev?.sync_enabled ? "Live Mirror Active" : "Paused"}
                   variant={hasSyncError ? "danger" : rev?.sync_enabled ? "success" : "neutral"}
                 />
               </div>
             </div>
             <div>
-              <span className="text-slate-400 block">Worksheet</span>
+              <span className="text-slate-400 block">Connected Worksheet</span>
               <span className="font-semibold text-navy-900 mt-1 block">
                 {snap?.worksheet_name || "Guest Tracker"}
-              </span>
-            </div>
-            <div>
-              <span className="text-slate-400 block">Published Snapshot Revision</span>
-              <span className="font-mono font-semibold text-navy-900 mt-1 block">
-                #{snap?.revision_number ?? rev?.snapshot_revision ?? 0}
-                {snap?.used_range ? ` (${snap.used_range})` : ""}
               </span>
             </div>
             <div>
@@ -107,14 +100,28 @@ export const SettingsPage: React.FC = () => {
               </span>
             </div>
             <div>
-              <span className="text-slate-400 block">Frontend Refresh Interval</span>
+              <span className="text-slate-400 block">Last Checked</span>
               <span className="font-medium text-navy-900 mt-1 block">
-                Every {rev?.poll_interval_seconds ?? 15} seconds
+                {rev?.last_checked_at
+                  ? new Date(rev.last_checked_at).toLocaleString()
+                  : rev?.last_synced_at
+                  ? new Date(rev.last_synced_at).toLocaleString()
+                  : "Pending check"}
               </span>
             </div>
             <div>
-              <span className="text-slate-400 block">Scheduled Recovery Reconciliation</span>
-              <span className="font-medium text-navy-900 mt-1 block">Every 5 minutes</span>
+              <span className="text-slate-400 block">Live Auto-Refresh</span>
+              <span className="font-medium text-navy-900 mt-1 block">
+                Every {rev?.poll_interval_seconds ?? 8} seconds
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-400 block">Instant Sheet Triggers</span>
+              <span className="font-medium text-navy-900 mt-1 block">
+                {(rev?.webhook_event_count ?? 0) > 0
+                  ? `Active${rev?.last_webhook_at ? ` · ${new Date(rev.last_webhook_at).toLocaleString()}` : ""}`
+                  : "Awaiting first sheet webhook"}
+              </span>
             </div>
           </div>
         </Card>
