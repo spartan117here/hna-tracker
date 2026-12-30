@@ -6,7 +6,6 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
-import pandas as pd
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.worksheet.datavalidation import DataValidation
 from sqlalchemy import select
@@ -345,6 +344,8 @@ def _read_rows_with_pandas_and_openpyxl(
 
     if not raw_records:
         return [], blank_skipped
+
+    import pandas as pd
 
     df = pd.DataFrame(raw_records)
     cleaned_records: List[Tuple[int, Dict[str, Any]]] = []

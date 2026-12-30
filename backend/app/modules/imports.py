@@ -1,7 +1,7 @@
+import csv
 import io
 from typing import List, Optional
 
-import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -208,11 +208,14 @@ def list_batch_errors(
                             "error_code": item.get("code", ""),
                             "message": item.get("message", ""),
                         })
-        df = pd.DataFrame(csv_rows, columns=["row_number", "severity", "field_name", "error_code", "message"])
-        buf = io.BytesIO()
-        df.to_csv(buf, index=False, encoding="utf-8")
+        sio = io.StringIO()
+        cols = ["row_number", "severity", "field_name", "error_code", "message"]
+        writer = csv.writer(sio, lineterminator="\n")
+        writer.writerow(cols)
+        for cr in csv_rows:
+            writer.writerow(["" if cr.get(c) is None else cr.get(c) for c in cols])
         return Response(
-            content=buf.getvalue(),
+            content=sio.getvalue().encode("utf-8"),
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="hna_import_issues_batch_{batch_id}.csv"'},
         )

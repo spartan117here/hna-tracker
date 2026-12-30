@@ -32,7 +32,7 @@ export const LoginPage: React.FC = () => {
   const onSubmit = async (values: LoginFormValues) => {
     setServerError(null);
     try {
-      await login(values.username, values.password);
+      await login(values.username.trim(), values.password);
       navigate("/");
     } catch (err) {
       setServerError(extractLoginError(err));

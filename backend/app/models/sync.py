@@ -32,7 +32,7 @@ class SheetSyncSource(TimestampMixin, Base):
         Boolean, default=False, server_default=text("false"), nullable=False
     )
     conflict_policy: Mapped[str] = mapped_column(
-        String(40), default="preserve_manual", server_default="preserve_manual", nullable=False
+        String(40), default="sheet_wins", server_default="sheet_wins", nullable=False
     )
     deletion_policy: Mapped[str] = mapped_column(
         String(40), default="soft_deactivate", server_default="soft_deactivate", nullable=False

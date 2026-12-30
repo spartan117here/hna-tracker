@@ -3,7 +3,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session
 
 from app.core.deps import (
     ROLE_ADMIN,
@@ -18,7 +18,8 @@ from app.core.deps import (
 )
 from app.core.exceptions import ForbiddenException, NotFoundException
 from app.database.session import get_db
-from app.models.customers import EventAttendance, Invitation
+from app.models.customers import Customer, EventAttendance, Invitation
+from app.models.organization import Branch, Employee
 from app.schemas.customers import AttendanceOut, AttendanceUpsertRequest
 from app.services.audit_service import log_audit
 from app.services.google_sheets_sync_service import mark_entity_manually_protected
@@ -33,6 +34,8 @@ def list_attendance(
     branch_id: Optional[int] = Query(None),
     attendance_status: Optional[str] = Query(None),
     time_slot: Optional[str] = Query(None),
+    limit: Optional[int] = Query(None, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
     current: CurrentUserContext = Depends(
         require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
     ),
@@ -42,13 +45,27 @@ def list_attendance(
     scoped_emp_id = enforce_employee_access(current, None)
 
     stmt = (
-        select(EventAttendance)
-        .join(EventAttendance.invitation)
-        .options(
-            joinedload(EventAttendance.invitation).joinedload(Invitation.customer),
-            joinedload(EventAttendance.invitation).joinedload(Invitation.inviting_employee),
-            joinedload(EventAttendance.invitation).joinedload(Invitation.inviting_branch),
+        select(
+            EventAttendance.id,
+            EventAttendance.invitation_id,
+            Invitation.event_id,
+            Invitation.customer_id,
+            Customer.external_customer_id,
+            Customer.customer_name,
+            Invitation.source,
+            Employee.employee_name.label("inviting_employee_name"),
+            Invitation.original_inviter_name,
+            Branch.branch_name.label("inviting_branch_name"),
+            EventAttendance.event_date,
+            EventAttendance.attendance_status,
+            EventAttendance.time_slot,
+            EventAttendance.remarks,
+            EventAttendance.updated_at,
         )
+        .join(EventAttendance.invitation)
+        .outerjoin(Invitation.customer)
+        .outerjoin(Invitation.inviting_employee)
+        .outerjoin(Invitation.inviting_branch)
     )
     if event_id is not None:
         stmt = stmt.where(Invitation.event_id == event_id)
@@ -63,25 +80,31 @@ def list_attendance(
     if time_slot:
         stmt = stmt.where(EventAttendance.time_slot == time_slot)
 
-    rows = db.execute(stmt.order_by(EventAttendance.event_date, EventAttendance.id.desc())).unique().scalars().all()
+    stmt = stmt.order_by(EventAttendance.event_date, EventAttendance.id.desc())
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+
+    rows = db.execute(stmt).all()
     return [
         {
-            "id": a.id,
-            "invitation_id": a.invitation_id,
-            "event_id": a.invitation.event_id,
-            "customer_id": a.invitation.customer_id,
-            "external_customer_id": a.invitation.customer.external_customer_id if a.invitation.customer else None,
-            "customer_name": a.invitation.customer.customer_name if a.invitation.customer else "",
-            "source": a.invitation.source,
-            "inviting_employee_name": a.invitation.inviting_employee.employee_name if a.invitation.inviting_employee else a.invitation.original_inviter_name,
-            "inviting_branch_name": a.invitation.inviting_branch.branch_name if a.invitation.inviting_branch else None,
-            "event_date": a.event_date,
-            "attendance_status": a.attendance_status,
-            "time_slot": a.time_slot,
-            "remarks": a.remarks,
-            "updated_at": a.updated_at,
+            "id": r.id,
+            "invitation_id": r.invitation_id,
+            "event_id": r.event_id,
+            "customer_id": r.customer_id,
+            "external_customer_id": r.external_customer_id,
+            "customer_name": r.customer_name or "",
+            "source": r.source,
+            "inviting_employee_name": r.inviting_employee_name or r.original_inviter_name,
+            "inviting_branch_name": r.inviting_branch_name,
+            "event_date": r.event_date,
+            "attendance_status": r.attendance_status,
+            "time_slot": r.time_slot,
+            "remarks": r.remarks,
+            "updated_at": r.updated_at,
         }
-        for a in rows
+        for r in rows
     ]
 
 

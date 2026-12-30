@@ -1,8 +1,11 @@
+import csv
 import hashlib
 import hmac
+import io
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from openpyxl import Workbook
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
@@ -27,6 +30,7 @@ from app.schemas.sync import (
     SheetSyncSourceCreate,
     SheetSyncSourceOut,
     SheetSyncSourceUpdate,
+    WorksheetSectionBOut,
     WorksheetSnapshotOut,
 )
 from app.services.audit_service import log_audit
@@ -35,6 +39,7 @@ from app.services.google_sheets_sync_service import (
     approve_and_execute_initial_sync,
     create_sync_source,
     get_live_sync_revision,
+    get_published_section_b_rows,
     get_published_worksheet_snapshot,
     inspect_spreadsheet,
     preview_initial_sync,
@@ -131,7 +136,7 @@ def get_sync_status(
         "managed_worksheet": (cfg.HNA_GOOGLE_WORKSHEET or "").strip() or None,
         "managed_header_row": int(cfg.HNA_GOOGLE_HEADER_ROW or 23),
         "reconcile_interval_seconds": cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS,
-        "poll_interval_seconds": max(15, cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS),
+        "poll_interval_seconds": max(10, min(15, int(cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS))),
         "sources": [SheetSyncSourceOut.model_validate(s) for s in sources],
     }
 
@@ -148,7 +153,7 @@ def live_revision(
     return LiveSyncRevisionOut(
         **rev,
         sync_enabled=bool(cfg.GOOGLE_SHEETS_SYNC_ENABLED),
-        poll_interval_seconds=max(15, cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS),
+        poll_interval_seconds=max(10, min(15, int(cfg.GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS))),
     )
 
 
@@ -163,6 +168,78 @@ def get_published_snapshot(
 ):
     snap = get_published_worksheet_snapshot(db, source_id=source_id, include_cells=include_cells)
     return WorksheetSnapshotOut.model_validate(snap)
+
+
+@router.get("/section-b", response_model=WorksheetSectionBOut)
+def get_published_section_b(
+    source_id: Optional[int] = Query(None),
+    search: Optional[str] = Query(None),
+    source: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    export: Optional[str] = Query(None, pattern="^(csv|xlsx)$"),
+    current: CurrentUserContext = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_AGM_AGS, ROLE_BRANCH_MANAGER, ROLE_SALESPERSON)
+    ),
+    db: Session = Depends(get_db),
+):
+    if export:
+        data = get_published_section_b_rows(
+            db,
+            source_id=source_id,
+            search=search,
+            source_filter=source,
+            page=1,
+            page_size=page_size,
+            unpaginated=True,
+        )
+        cols = data.get("columns") or []
+        headers = [str(c.get("header") or "") for c in cols]
+        col_letters = [str(c.get("column_letter") or "") for c in cols]
+        items = data.get("items") or []
+        if export == "csv":
+            sio = io.StringIO()
+            writer = csv.writer(sio, lineterminator="\n")
+            writer.writerow(headers)
+            for row in items:
+                cells = row.get("cells") or {}
+                writer.writerow([
+                    (cells.get(ltr) or {}).get("display_value") or ""
+                    for ltr in col_letters
+                ])
+            return Response(
+                content=sio.getvalue().encode("utf-8"),
+                media_type="text/csv",
+                headers={"Content-Disposition": 'attachment; filename="guest-tracker-section-b.csv"'},
+            )
+        buf = io.BytesIO()
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet(title=str(data.get("worksheet_name") or "Guest Tracker")[:31])
+        if headers:
+            ws.append(headers)
+        for row in items:
+            cells = row.get("cells") or {}
+            ws.append([
+                (cells.get(ltr) or {}).get("display_value") or ""
+                for ltr in col_letters
+            ])
+        wb.save(buf)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="guest-tracker-section-b.xlsx"'},
+        )
+
+    data = get_published_section_b_rows(
+        db,
+        source_id=source_id,
+        search=search,
+        source_filter=source,
+        page=page,
+        page_size=page_size,
+        unpaginated=False,
+    )
+    return WorksheetSectionBOut.model_validate(data)
 
 
 @router.post("/inspect")
@@ -370,24 +447,32 @@ async def scheduled_reconcile_webhook(
 ):
     raw_body = await request.body()
     _verify_webhook_auth(raw_body, x_hna_webhook_secret, x_hna_webhook_signature)
-    sources = db.execute(
-        select(SheetSyncSource).where(
-            SheetSyncSource.sync_enabled.is_(True),
-            SheetSyncSource.initial_sync_approved.is_(True),
+    source_ids = list(
+        db.execute(
+            select(SheetSyncSource.id)
+            .where(
+                SheetSyncSource.sync_enabled.is_(True),
+                SheetSyncSource.initial_sync_approved.is_(True),
+            )
+            .order_by(SheetSyncSource.id)
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
+    if db.in_transaction() and not (db.new or db.dirty or db.deleted):
+        db.commit()
     results = []
-    for src in sources:
+    for sid in source_ids:
         try:
-            run = reconcile_source(db, source_id=src.id, trigger_source="scheduler")
-            results.append({"source_id": src.id, "run_id": run.id, "status": run.status})
+            run = reconcile_source(db, source_id=sid, trigger_source="scheduler")
+            results.append({"source_id": sid, "run_id": run.id, "status": run.status})
         except Exception as exc:
             db.rollback()
             err_msg = (getattr(exc, "detail", None) or str(exc) or exc.__class__.__name__)[:2000]
-            refetched = db.get(SheetSyncSource, src.id)
+            refetched = db.get(SheetSyncSource, sid)
             if refetched is not None:
                 refetched.last_sync_status = "error"
                 refetched.last_error_message = err_msg
                 db.commit()
-            results.append({"source_id": src.id, "status": "error", "error": err_msg})
+            results.append({"source_id": sid, "status": "error", "error": err_msg})
     return {"reconciled_sources": len(results), "results": results}

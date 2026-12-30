@@ -1,12 +1,14 @@
+import csv
 import io
+import json
 from datetime import date
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-import pandas as pd
 from fastapi import APIRouter, Depends, Query, Response
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, joinedload
+from openpyxl import Workbook
+from sqlalchemy import case, func, select
+from sqlalchemy.orm import Session
 
 from app.core.deps import (
     ROLE_ADMIN,
@@ -31,6 +33,12 @@ from app.services.google_sheets_sync_service import get_published_worksheet_snap
 router = APIRouter(prefix="/reports", tags=["Dashboard & Reports"])
 
 
+def _resolve_dashboard_event(db: Session, event_id: Optional[int]) -> Optional[Event]:
+    if event_id:
+        return db.get(Event, event_id)
+    return db.execute(select(Event).order_by(Event.id.desc()).limit(1)).scalar_one_or_none()
+
+
 @router.get("/dashboard")
 def get_dashboard_summary(
     event_id: Optional[int] = Query(None),
@@ -43,39 +51,79 @@ def get_dashboard_summary(
     scoped_branch_id = enforce_branch_access(current, branch_id)
     scoped_emp_id = enforce_employee_access(current, None)
 
-    event = db.get(Event, event_id) if event_id else db.execute(select(Event).order_by(Event.id.desc())).scalar_one_or_none()
+    event = _resolve_dashboard_event(db, event_id)
     if not event:
         return {"event": None, "kpis": {}, "source_progress": [], "branch_progress": [], "employee_performance": []}
 
-    # Load event targets
     targets = db.execute(
         select(EventSourceTarget).where(EventSourceTarget.event_id == event.id).order_by(EventSourceTarget.display_order)
     ).scalars().all()
 
     inv_stmt = (
-        select(Invitation)
-        .join(Invitation.customer)
-        .options(
-            joinedload(Invitation.customer),
-            joinedload(Invitation.inviting_employee),
-            joinedload(Invitation.inviting_branch),
-            joinedload(Invitation.attendance_records),
-            joinedload(Invitation.followups),
+        select(
+            Invitation.id,
+            Invitation.customer_id,
+            Invitation.source,
+            Invitation.inviting_employee_id,
+            Invitation.inviting_branch_id,
+            Invitation.invitation_status,
+            Invitation.match_status,
+            Invitation.is_personal_invitation,
+            Customer.gold_weight,
+            Customer.diamond_cts,
+            Customer.silver_weight,
+            Employee.employee_name.label("inviting_employee_name"),
+            Branch.branch_name.label("inviting_branch_name"),
         )
+        .join(Invitation.customer)
+        .outerjoin(Invitation.inviting_employee)
+        .outerjoin(Invitation.inviting_branch)
         .where(
             Invitation.event_id == event.id,
             Invitation.is_active.is_(True),
             Customer.is_active.is_(True),
         )
     )
+    fu_stmt = (
+        select(Followup.invitation_id, func.count(Followup.id))
+        .join(Followup.invitation)
+        .join(Invitation.customer)
+        .where(
+            Invitation.event_id == event.id,
+            Invitation.is_active.is_(True),
+            Customer.is_active.is_(True),
+        )
+        .group_by(Followup.invitation_id)
+    )
+    att_stmt = (
+        select(
+            EventAttendance.invitation_id,
+            Invitation.customer_id,
+            EventAttendance.event_date,
+        )
+        .join(EventAttendance.invitation)
+        .join(Invitation.customer)
+        .where(
+            Invitation.event_id == event.id,
+            Invitation.is_active.is_(True),
+            Customer.is_active.is_(True),
+            EventAttendance.attendance_status == "Attended",
+        )
+    )
+
     if scoped_branch_id is not None:
         inv_stmt = inv_stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
+        fu_stmt = fu_stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
+        att_stmt = att_stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
     if scoped_emp_id is not None:
         inv_stmt = inv_stmt.where(Invitation.inviting_employee_id == scoped_emp_id)
+        fu_stmt = fu_stmt.where(Invitation.inviting_employee_id == scoped_emp_id)
+        att_stmt = att_stmt.where(Invitation.inviting_employee_id == scoped_emp_id)
 
-    invitations = list(db.execute(inv_stmt).unique().scalars().all())
+    inv_rows = db.execute(inv_stmt).all()
+    fu_counts: Dict[int, int] = dict(db.execute(fu_stmt).all())
+    att_rows = db.execute(att_stmt).all()
 
-    # Target calculation aligned to user scope
     if scoped_branch_id is not None:
         total_target = sum(t.invite_target for t in targets if t.branch_id == scoped_branch_id)
     elif scoped_emp_id is not None:
@@ -86,6 +134,18 @@ def get_dashboard_summary(
     d1 = event.start_date or date(2027, 2, 6)
     d2 = event.end_date or date(2027, 2, 7)
 
+    attended_inv_ids: set[int] = set()
+    unique_attended_customers: set[int] = set()
+    day1_attended = 0
+    day2_attended = 0
+    for att_inv_id, att_cust_id, att_date in att_rows:
+        attended_inv_ids.add(att_inv_id)
+        unique_attended_customers.add(att_cust_id)
+        if att_date == d1:
+            day1_attended += 1
+        elif att_date == d2:
+            day2_attended += 1
+
     confirmed = 0
     pending_resp = 0
     followups_pending = 0
@@ -95,52 +155,10 @@ def get_dashboard_summary(
     gold_total = Decimal("0.000")
     diamond_total = Decimal("0.000")
     silver_total = Decimal("0.000")
-    day1_attended = 0
-    day2_attended = 0
-    unique_attended_customers = set()
 
-    for inv in invitations:
-        if inv.is_personal_invitation:
-            personal_inv += 1
-        if inv.invitation_status == "Confirmed":
-            confirmed += 1
-        elif inv.invitation_status in {"No response", "Follow-up needed", "Interested"}:
-            pending_resp += 1
-        if inv.invitation_status == "Follow-up needed" or (
-            len(inv.followups) == 0 and inv.invitation_status in {"No response", "Interested"}
-        ):
-            followups_pending += 1
-        if inv.match_status in {"unmatched", "ambiguous"} or inv.inviting_employee_id is None:
-            unmatched_inviters += 1
-        followups_completed += len(inv.followups)
-        if inv.customer:
-            gold_total += inv.customer.gold_weight or Decimal("0")
-            diamond_total += inv.customer.diamond_cts or Decimal("0")
-            silver_total += inv.customer.silver_weight or Decimal("0")
-        for att in inv.attendance_records:
-            if att.attendance_status == "Attended":
-                unique_attended_customers.add(inv.customer_id)
-                if att.event_date == d1:
-                    day1_attended += 1
-                elif att.event_date == d2:
-                    day2_attended += 1
-
-    # Source-wise progress (matching Master Excel Section A — always includes all 13 entries)
-    all_event_invs = (
-        db.execute(
-            select(Invitation)
-            .join(Invitation.customer)
-            .options(joinedload(Invitation.customer))
-            .where(
-                Invitation.event_id == event.id,
-                Invitation.is_active.is_(True),
-                Customer.is_active.is_(True),
-            )
-        )
-        .unique()
-        .scalars()
-        .all()
-    )
+    branch_buckets: Dict[int, Dict[str, Any]] = {}
+    emp_buckets: Dict[int, Dict[str, Any]] = {}
+    unscoped = scoped_branch_id is None and scoped_emp_id is None
 
     source_stats: Dict[str, Dict[str, Any]] = {}
     for t in targets:
@@ -154,32 +172,139 @@ def get_dashboard_summary(
             "diamond_cts": 0.0,
             "silver_weight": 0.0,
         }
-    for inv in all_event_invs:
-        bucket = source_stats.setdefault(
-            inv.source,
-            {
-                "source": inv.source,
-                "invite_target": 0,
-                "invited": 0,
-                "personal_invitations": 0,
-                "confirmed": 0,
-                "gold_weight": 0.0,
-                "diamond_cts": 0.0,
-                "silver_weight": 0.0,
-            },
-        )
-        bucket["invited"] += 1
-        if inv.is_personal_invitation:
-            bucket["personal_invitations"] += 1
-        if inv.invitation_status == "Confirmed":
-            bucket["confirmed"] += 1
-        if inv.customer:
-            bucket["gold_weight"] = round(bucket["gold_weight"] + float(inv.customer.gold_weight or 0), 3)
-            bucket["diamond_cts"] = round(bucket["diamond_cts"] + float(inv.customer.diamond_cts or 0), 3)
-            bucket["silver_weight"] = round(bucket["silver_weight"] + float(inv.customer.silver_weight or 0), 3)
+
+    scoped_customer_ids: set[int] = set()
+    for r in inv_rows:
+        scoped_customer_ids.add(r.customer_id)
+        fu_count = fu_counts.get(r.id, 0)
+        is_att = r.id in attended_inv_ids
+
+        if r.is_personal_invitation:
+            personal_inv += 1
+        if r.invitation_status == "Confirmed":
+            confirmed += 1
+        elif r.invitation_status in {"No response", "Follow-up needed", "Interested"}:
+            pending_resp += 1
+        if r.invitation_status == "Follow-up needed" or (
+            fu_count == 0 and r.invitation_status in {"No response", "Interested"}
+        ):
+            followups_pending += 1
+        if r.match_status in {"unmatched", "ambiguous"} or r.inviting_employee_id is None:
+            unmatched_inviters += 1
+        followups_completed += fu_count
+
+        g_dec = r.gold_weight or Decimal("0")
+        d_dec = r.diamond_cts or Decimal("0")
+        s_dec = r.silver_weight or Decimal("0")
+        gold_total += g_dec
+        diamond_total += d_dec
+        silver_total += s_dec
+
+        if unscoped:
+            bucket = source_stats.setdefault(
+                r.source,
+                {
+                    "source": r.source,
+                    "invite_target": 0,
+                    "invited": 0,
+                    "personal_invitations": 0,
+                    "confirmed": 0,
+                    "gold_weight": 0.0,
+                    "diamond_cts": 0.0,
+                    "silver_weight": 0.0,
+                },
+            )
+            bucket["invited"] += 1
+            if r.is_personal_invitation:
+                bucket["personal_invitations"] += 1
+            if r.invitation_status == "Confirmed":
+                bucket["confirmed"] += 1
+            bucket["gold_weight"] = round(bucket["gold_weight"] + float(g_dec), 3)
+            bucket["diamond_cts"] = round(bucket["diamond_cts"] + float(d_dec), 3)
+            bucket["silver_weight"] = round(bucket["silver_weight"] + float(s_dec), 3)
+
+        if r.inviting_branch_id is not None:
+            bb = branch_buckets.setdefault(
+                r.inviting_branch_id,
+                {"invited": 0, "confirmed": 0, "attended": 0, "followups": 0, "gold_weight": 0.0, "diamond_cts": 0.0},
+            )
+            bb["invited"] += 1
+            if r.invitation_status == "Confirmed":
+                bb["confirmed"] += 1
+            if is_att:
+                bb["attended"] += 1
+            bb["followups"] += fu_count
+            bb["gold_weight"] += float(g_dec)
+            bb["diamond_cts"] += float(d_dec)
+
+        if r.inviting_employee_id is not None:
+            eid = r.inviting_employee_id
+            eb = emp_buckets.setdefault(
+                eid,
+                {
+                    "employee_id": eid,
+                    "employee_name": r.inviting_employee_name or f"Employee #{eid}",
+                    "branch_name": r.inviting_branch_name or "Unassigned",
+                    "invited": 0,
+                    "confirmed": 0,
+                    "followups": 0,
+                    "attended": 0,
+                    "gold_weight": 0.0,
+                    "diamond_cts": 0.0,
+                },
+            )
+            eb["invited"] += 1
+            if r.invitation_status == "Confirmed":
+                eb["confirmed"] += 1
+            eb["followups"] += fu_count
+            if is_att:
+                eb["attended"] += 1
+            eb["gold_weight"] = round(eb["gold_weight"] + float(g_dec), 3)
+            eb["diamond_cts"] = round(eb["diamond_cts"] + float(d_dec), 3)
+
+    if not unscoped:
+        # Compute full-event source metrics via SQL GROUP BY without loading full ORM rows twice
+        agg_rows = db.execute(
+            select(
+                Invitation.source,
+                func.count(Invitation.id).label("invited"),
+                func.sum(case((Invitation.is_personal_invitation.is_(True), 1), else_=0)).label("personal_invitations"),
+                func.sum(case((Invitation.invitation_status == "Confirmed", 1), else_=0)).label("confirmed"),
+                func.coalesce(func.sum(Customer.gold_weight), 0).label("gold_weight"),
+                func.coalesce(func.sum(Customer.diamond_cts), 0).label("diamond_cts"),
+                func.coalesce(func.sum(Customer.silver_weight), 0).label("silver_weight"),
+            )
+            .join(Invitation.customer)
+            .where(
+                Invitation.event_id == event.id,
+                Invitation.is_active.is_(True),
+                Customer.is_active.is_(True),
+            )
+            .group_by(Invitation.source)
+        ).all()
+        for agg in agg_rows:
+            bucket = source_stats.setdefault(
+                agg.source,
+                {
+                    "source": agg.source,
+                    "invite_target": 0,
+                    "invited": 0,
+                    "personal_invitations": 0,
+                    "confirmed": 0,
+                    "gold_weight": 0.0,
+                    "diamond_cts": 0.0,
+                    "silver_weight": 0.0,
+                },
+            )
+            bucket["invited"] = int(agg.invited or 0)
+            bucket["personal_invitations"] = int(agg.personal_invitations or 0)
+            bucket["confirmed"] = int(agg.confirmed or 0)
+            bucket["gold_weight"] = round(float(agg.gold_weight or 0), 3)
+            bucket["diamond_cts"] = round(float(agg.diamond_cts or 0), 3)
+            bucket["silver_weight"] = round(float(agg.silver_weight or 0), 3)
 
     db_source_list = list(source_stats.values())
-    snapshot_data = get_published_worksheet_snapshot(db) if (scoped_branch_id is None and scoped_emp_id is None) else None
+    snapshot_data = get_published_worksheet_snapshot(db) if unscoped else None
     use_section_a_snapshot = bool(
         snapshot_data
         and snapshot_data.get("has_snapshot")
@@ -262,89 +387,77 @@ def get_dashboard_summary(
         }
 
     # Branch-wise progress (participating branches)
-    branch_stmt = select(Branch).where(Branch.is_participating.is_(True))
+    branch_stmt = select(Branch.id, Branch.branch_code, Branch.branch_name).where(Branch.is_participating.is_(True))
     if scoped_branch_id is not None:
         branch_stmt = branch_stmt.where(Branch.id == scoped_branch_id)
-    part_branches = db.execute(branch_stmt.order_by(Branch.id)).scalars().all()
-    target_by_branch = {}
+    part_branches = db.execute(branch_stmt.order_by(Branch.id)).all()
+    target_by_branch: Dict[int, int] = {}
     for t in targets:
         if t.branch_id:
             target_by_branch[t.branch_id] = target_by_branch.get(t.branch_id, 0) + t.invite_target
 
     branch_progress = []
-    for b in part_branches:
-        b_invs = [i for i in invitations if i.inviting_branch_id == b.id]
+    for b_id, b_code, b_name in part_branches:
+        bb = branch_buckets.get(b_id)
         branch_progress.append({
-            "branch_id": b.id,
-            "branch_code": b.branch_code,
-            "branch_name": b.branch_name,
-            "invite_target": target_by_branch.get(b.id, 0),
-            "invited": len(b_invs),
-            "confirmed": sum(1 for i in b_invs if i.invitation_status == "Confirmed"),
-            "attended": sum(
-                1 for i in b_invs if any(a.attendance_status == "Attended" for a in i.attendance_records)
-            ),
-            "followups": sum(len(i.followups) for i in b_invs),
-            "gold_weight": round(sum(float(i.customer.gold_weight or 0) for i in b_invs if i.customer), 3),
-            "diamond_cts": round(sum(float(i.customer.diamond_cts or 0) for i in b_invs if i.customer), 3),
+            "branch_id": b_id,
+            "branch_code": b_code,
+            "branch_name": b_name,
+            "invite_target": target_by_branch.get(b_id, 0),
+            "invited": bb["invited"] if bb else 0,
+            "confirmed": bb["confirmed"] if bb else 0,
+            "attended": bb["attended"] if bb else 0,
+            "followups": bb["followups"] if bb else 0,
+            "gold_weight": round(bb["gold_weight"], 3) if bb else 0.0,
+            "diamond_cts": round(bb["diamond_cts"], 3) if bb else 0.0,
         })
 
-    # Employee-wise performance
-    emp_buckets: Dict[int, Dict[str, Any]] = {}
-    for inv in invitations:
-        if inv.inviting_employee_id is None:
-            continue
-        eid = inv.inviting_employee_id
-        if eid not in emp_buckets:
-            emp_buckets[eid] = {
-                "employee_id": eid,
-                "employee_name": inv.inviting_employee.employee_name if inv.inviting_employee else f"Employee #{eid}",
-                "branch_name": inv.inviting_branch.branch_name if inv.inviting_branch else "Unassigned",
-                "invited": 0,
-                "confirmed": 0,
-                "followups": 0,
-                "attended": 0,
-                "gold_weight": 0.0,
-                "diamond_cts": 0.0,
-            }
-        eb = emp_buckets[eid]
-        eb["invited"] += 1
-        if inv.invitation_status == "Confirmed":
-            eb["confirmed"] += 1
-        eb["followups"] += len(inv.followups)
-        if any(a.attendance_status == "Attended" for a in inv.attendance_records):
-            eb["attended"] += 1
-        if inv.customer:
-            eb["gold_weight"] = round(eb["gold_weight"] + float(inv.customer.gold_weight or 0), 3)
-            eb["diamond_cts"] = round(eb["diamond_cts"] + float(inv.customer.diamond_cts or 0), 3)
-
-    # Purchase & Incentive Stats
-    purchases_stmt = select(Purchase).options(joinedload(Purchase.attribution)).where(Purchase.event_id == event.id)
-    purchases = list(db.execute(purchases_stmt).unique().scalars().all())
-    scoped_purchases = []
-    for p in purchases:
+    # Purchase & Incentive Stats via lightweight flat projections / aggregates
+    purchase_stmt = (
+        select(
+            Purchase.purchasing_branch_id,
+            Purchase.is_event_date_eligible,
+            Purchase.reconciliation_status,
+            Purchase.net_amount,
+            PurchaseAttribution.original_inviting_branch_id,
+            PurchaseAttribution.original_inviting_employee_id,
+            PurchaseAttribution.is_cross_branch,
+        )
+        .outerjoin(Purchase.attribution)
+        .where(Purchase.event_id == event.id)
+    )
+    purchase_rows = db.execute(purchase_stmt).all()
+    purchase_count = 0
+    eligible_purchase_count = 0
+    eligible_purchase_amount = Decimal("0")
+    cross_branch_count = 0
+    for p in purchase_rows:
         if scoped_branch_id is not None:
-            if p.purchasing_branch_id != scoped_branch_id and not (p.attribution and p.attribution.original_inviting_branch_id == scoped_branch_id):
+            if p.purchasing_branch_id != scoped_branch_id and p.original_inviting_branch_id != scoped_branch_id:
                 continue
         if scoped_emp_id is not None:
-            if not p.attribution or p.attribution.original_inviting_employee_id != scoped_emp_id:
+            if p.original_inviting_employee_id != scoped_emp_id:
                 continue
-        scoped_purchases.append(p)
+        purchase_count += 1
+        if p.is_event_date_eligible and p.reconciliation_status != "adjusted":
+            eligible_purchase_count += 1
+            eligible_purchase_amount += p.net_amount or Decimal("0")
+            if p.is_cross_branch:
+                cross_branch_count += 1
 
-    eligible_purchases = [p for p in scoped_purchases if p.is_event_date_eligible and p.reconciliation_status != "adjusted"]
-    cross_branch_count = sum(1 for p in eligible_purchases if p.attribution and p.attribution.is_cross_branch)
-
-    policy = db.execute(select(IncentivePolicy).where(IncentivePolicy.event_id == event.id)).scalar_one_or_none()
-    inc_stmt = select(Incentive).where(Incentive.event_id == event.id)
+    policy = db.execute(select(IncentivePolicy.is_calculation_enabled).where(IncentivePolicy.event_id == event.id)).scalar_one_or_none()
+    inc_stmt = select(func.count(Incentive.id), func.coalesce(func.sum(Incentive.calculated_incentive_amount), 0)).where(
+        Incentive.event_id == event.id
+    )
     if scoped_branch_id is not None:
         inc_stmt = inc_stmt.where(Incentive.branch_id == scoped_branch_id)
     if scoped_emp_id is not None:
         inc_stmt = inc_stmt.where(Incentive.employee_id == scoped_emp_id)
-    incentives = db.execute(inc_stmt).scalars().all()
+    inc_count, inc_sum = db.execute(inc_stmt).one()
 
     total_customers = (
-        len({inv.customer_id for inv in invitations})
-        if (scoped_branch_id is not None or scoped_emp_id is not None)
+        len(scoped_customer_ids)
+        if not unscoped
         else db.execute(select(func.count()).select_from(Customer).where(Customer.is_active.is_(True))).scalar_one()
     )
     emp_count_stmt = select(func.count()).select_from(Employee).where(Employee.is_active.is_(True))
@@ -373,7 +486,7 @@ def get_dashboard_summary(
             ),
             "total_customers": total_customers,
             "total_employees": total_employees,
-            "total_invited": len(invitations),
+            "total_invited": len(inv_rows),
             "personal_invitations": (
                 source_totals.get("personal_invitations")
                 if use_section_a_snapshot
@@ -402,17 +515,13 @@ def get_dashboard_summary(
                 else float(diamond_total)
             ),
             "silver_weight": float(silver_total),
-            "purchase_count": len(scoped_purchases),
-            "eligible_purchase_count": len(eligible_purchases),
-            "eligible_purchase_amount": float(sum((p.net_amount or Decimal("0")) for p in eligible_purchases)),
+            "purchase_count": purchase_count,
+            "eligible_purchase_count": eligible_purchase_count,
+            "eligible_purchase_amount": float(eligible_purchase_amount),
             "cross_branch_purchase_count": cross_branch_count,
-            "incentive_policy_enabled": bool(policy and policy.is_calculation_enabled),
-            "incentive_records_count": len(incentives),
-            "incentive_total_calculated": (
-                float(sum((i.calculated_incentive_amount or Decimal("0")) for i in incentives))
-                if policy and policy.is_calculation_enabled
-                else None
-            ),
+            "incentive_policy_enabled": bool(policy),
+            "incentive_records_count": int(inc_count or 0),
+            "incentive_total_calculated": (float(inc_sum or 0) if policy else None),
         },
         "section_a_source": use_section_a_snapshot,
         "worksheet_snapshot": (
@@ -437,19 +546,40 @@ def get_dashboard_summary(
     }
 
 
+def _export_cell_value(val: Any) -> Any:
+    if isinstance(val, (dict, list, tuple)):
+        return json.dumps(val, default=str)
+    if isinstance(val, Decimal):
+        return float(val)
+    return val
+
+
 def _export_dataframe(rows: List[Dict[str, Any]], export: str, filename_base: str) -> Response:
-    df = pd.DataFrame(rows)
     if export == "csv":
-        csv_bytes = df.to_csv(index=False).encode("utf-8")
+        sio = io.StringIO()
+        if rows:
+            headers = list(rows[0].keys())
+            writer = csv.writer(sio, lineterminator="\n")
+            writer.writerow(headers)
+            for row in rows:
+                writer.writerow(["" if row.get(h) is None else _export_cell_value(row.get(h)) for h in headers])
+        else:
+            sio.write("\n")
         return Response(
-            content=csv_bytes,
+            content=sio.getvalue().encode("utf-8"),
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{filename_base}.csv"'},
         )
     if export == "xlsx":
         buf = io.BytesIO()
-        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Report")
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet(title="Report")
+        if rows:
+            headers = list(rows[0].keys())
+            ws.append(headers)
+            for row in rows:
+                ws.append([_export_cell_value(row.get(h)) for h in headers])
+        wb.save(buf)
         return Response(
             content=buf.getvalue(),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -472,64 +602,106 @@ def get_report(
     if export and "reports.export" not in current.permission_codes:
         raise ForbiddenException("Your role does not have permission to export reports")
 
-    dash = get_dashboard_summary(event_id=event_id, branch_id=branch_id, current=current, db=db)
     scoped_branch_id = enforce_branch_access(current, branch_id)
     scoped_emp_id = enforce_employee_access(current, None)
 
     rows: List[Dict[str, Any]] = []
-    if report_type == "branch-wise":
-        rows = dash["branch_progress"]
-    elif report_type == "employee-wise":
-        rows = dash["employee_performance"]
-    elif report_type == "source-progress":
-        rows = dash["source_progress"]
+    if report_type in {"branch-wise", "employee-wise", "source-progress"}:
+        dash = get_dashboard_summary(event_id=event_id, branch_id=branch_id, current=current, db=db)
+        if report_type == "branch-wise":
+            rows = dash["branch_progress"]
+        elif report_type == "employee-wise":
+            rows = dash["employee_performance"]
+        else:
+            rows = dash["source_progress"]
     elif report_type in {"invitations", "customer-responses", "attendance", "metal-summary"}:
+        event = _resolve_dashboard_event(db, event_id)
         stmt = (
-            select(Invitation)
-            .join(Invitation.customer)
-            .options(
-                joinedload(Invitation.customer),
-                joinedload(Invitation.inviting_employee),
-                joinedload(Invitation.inviting_branch),
-                joinedload(Invitation.attendance_records),
+            select(
+                Invitation.id.label("invitation_id"),
+                Customer.external_customer_id,
+                Customer.customer_name,
+                Customer.mobile_number,
+                Customer.customer_category,
+                Invitation.source,
+                Employee.employee_name.label("inviting_employee"),
+                Invitation.original_inviter_name,
+                Branch.branch_name.label("inviting_branch"),
+                Invitation.invitation_status,
+                Invitation.match_status,
+                Customer.gold_weight,
+                Customer.diamond_cts,
+                Customer.silver_weight,
             )
+            .join(Invitation.customer)
+            .outerjoin(Invitation.inviting_employee)
+            .outerjoin(Invitation.inviting_branch)
             .where(Invitation.is_active.is_(True), Customer.is_active.is_(True))
         )
-        if dash["event"]:
-            stmt = stmt.where(Invitation.event_id == dash["event"]["id"])
+        att_stmt = (
+            select(
+                EventAttendance.invitation_id,
+                EventAttendance.event_date,
+                EventAttendance.attendance_status,
+                EventAttendance.time_slot,
+            )
+            .join(EventAttendance.invitation)
+            .join(Invitation.customer)
+            .where(Invitation.is_active.is_(True), Customer.is_active.is_(True))
+        )
+        if event is not None:
+            stmt = stmt.where(Invitation.event_id == event.id)
+            att_stmt = att_stmt.where(Invitation.event_id == event.id)
         if scoped_branch_id is not None:
             stmt = stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
+            att_stmt = att_stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
         if scoped_emp_id is not None:
             stmt = stmt.where(Invitation.inviting_employee_id == scoped_emp_id)
+            att_stmt = att_stmt.where(Invitation.inviting_employee_id == scoped_emp_id)
 
-        invs = db.execute(stmt.order_by(Invitation.id.desc())).unique().scalars().all()
-        for inv in invs:
-            att_str = ", ".join(f"{a.event_date}: {a.attendance_status} ({a.time_slot or '-'})" for a in inv.attendance_records)
+        att_by_inv: Dict[int, List[str]] = {}
+        for att in db.execute(att_stmt.order_by(EventAttendance.id)).all():
+            att_by_inv.setdefault(att.invitation_id, []).append(
+                f"{att.event_date}: {att.attendance_status} ({att.time_slot or '-'})"
+            )
+
+        for r in db.execute(stmt.order_by(Invitation.id.desc())).all():
             rows.append({
-                "cust_id": inv.customer.external_customer_id if inv.customer else None,
-                "customer_name": inv.customer.customer_name if inv.customer else "",
-                "mobile_number": inv.customer.mobile_number if inv.customer else None,
-                "customer_category": inv.customer.customer_category if inv.customer else None,
-                "source": inv.source,
-                "inviting_employee": inv.inviting_employee.employee_name if inv.inviting_employee else inv.original_inviter_name,
-                "inviting_branch": inv.inviting_branch.branch_name if inv.inviting_branch else None,
-                "invitation_status": inv.invitation_status,
-                "match_status": inv.match_status,
-                "gold_weight": float(inv.customer.gold_weight or 0) if inv.customer else 0.0,
-                "diamond_cts": float(inv.customer.diamond_cts or 0) if inv.customer else 0.0,
-                "silver_weight": float(inv.customer.silver_weight or 0) if inv.customer else 0.0,
-                "attendance": att_str,
+                "cust_id": r.external_customer_id,
+                "customer_name": r.customer_name or "",
+                "mobile_number": r.mobile_number,
+                "customer_category": r.customer_category,
+                "source": r.source,
+                "inviting_employee": r.inviting_employee or r.original_inviter_name,
+                "inviting_branch": r.inviting_branch,
+                "invitation_status": r.invitation_status,
+                "match_status": r.match_status,
+                "gold_weight": float(r.gold_weight or 0),
+                "diamond_cts": float(r.diamond_cts or 0),
+                "silver_weight": float(r.silver_weight or 0),
+                "attendance": ", ".join(att_by_inv.get(r.invitation_id, ())),
             })
     elif report_type == "purchase-attributions":
+        OrigBranch = Branch.__table__.alias("orig_branch")
+        PurchBranch = Branch.__table__.alias("purch_branch")
         stmt = (
-            select(PurchaseAttribution)
-            .join(PurchaseAttribution.purchase)
-            .options(
-                joinedload(PurchaseAttribution.purchase).joinedload(Purchase.customer),
-                joinedload(PurchaseAttribution.original_inviting_employee),
-                joinedload(PurchaseAttribution.original_inviting_branch),
-                joinedload(PurchaseAttribution.purchasing_branch),
+            select(
+                Purchase.invoice_number,
+                Purchase.invoice_date,
+                Customer.customer_name.label("cust_name"),
+                Purchase.customer_name_raw,
+                PurchBranch.c.branch_name.label("purchasing_branch"),
+                OrigBranch.c.branch_name.label("original_inviting_branch"),
+                Employee.employee_name.label("original_inviting_employee"),
+                PurchaseAttribution.is_cross_branch,
+                Purchase.net_amount,
+                PurchaseAttribution.attribution_status,
             )
+            .join(PurchaseAttribution.purchase)
+            .outerjoin(Purchase.customer)
+            .outerjoin(PurchaseAttribution.original_inviting_employee)
+            .outerjoin(OrigBranch, OrigBranch.c.id == PurchaseAttribution.original_inviting_branch_id)
+            .outerjoin(PurchBranch, PurchBranch.c.id == PurchaseAttribution.purchasing_branch_id)
         )
         if scoped_branch_id is not None:
             stmt = stmt.where(
@@ -538,29 +710,40 @@ def get_report(
             )
         if scoped_emp_id is not None:
             stmt = stmt.where(PurchaseAttribution.original_inviting_employee_id == scoped_emp_id)
-        for a in db.execute(stmt).unique().scalars().all():
+        for a in db.execute(stmt).all():
             rows.append({
-                "invoice_number": a.purchase.invoice_number,
-                "invoice_date": str(a.purchase.invoice_date),
-                "customer_name": a.purchase.customer.customer_name if a.purchase.customer else a.purchase.customer_name_raw,
-                "purchasing_branch": a.purchasing_branch.branch_name if a.purchasing_branch else None,
-                "original_inviting_branch": a.original_inviting_branch.branch_name if a.original_inviting_branch else None,
-                "original_inviting_employee": a.original_inviting_employee.employee_name if a.original_inviting_employee else None,
+                "invoice_number": a.invoice_number,
+                "invoice_date": str(a.invoice_date),
+                "customer_name": a.cust_name if a.cust_name else a.customer_name_raw,
+                "purchasing_branch": a.purchasing_branch,
+                "original_inviting_branch": a.original_inviting_branch,
+                "original_inviting_employee": a.original_inviting_employee,
                 "is_cross_branch": a.is_cross_branch,
-                "net_amount": float(a.purchase.net_amount),
+                "net_amount": float(a.net_amount),
                 "attribution_status": a.attribution_status,
             })
     elif report_type == "incentives":
-        stmt = select(Incentive).options(joinedload(Incentive.employee), joinedload(Incentive.branch))
+        stmt = (
+            select(
+                Incentive.id,
+                Employee.employee_name,
+                Branch.branch_name,
+                Incentive.eligible_amount,
+                Incentive.calculated_incentive_amount,
+                Incentive.status,
+            )
+            .outerjoin(Incentive.employee)
+            .outerjoin(Incentive.branch)
+        )
         if scoped_branch_id is not None:
             stmt = stmt.where(Incentive.branch_id == scoped_branch_id)
         if scoped_emp_id is not None:
             stmt = stmt.where(Incentive.employee_id == scoped_emp_id)
-        for inc in db.execute(stmt).unique().scalars().all():
+        for inc in db.execute(stmt).all():
             rows.append({
                 "incentive_id": inc.id,
-                "employee_name": inc.employee.employee_name if inc.employee else None,
-                "branch_name": inc.branch.branch_name if inc.branch else None,
+                "employee_name": inc.employee_name,
+                "branch_name": inc.branch_name,
                 "eligible_amount": float(inc.eligible_amount),
                 "calculated_incentive_amount": float(inc.calculated_incentive_amount) if inc.calculated_incentive_amount is not None else None,
                 "status": inc.status,

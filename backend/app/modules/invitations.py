@@ -1,8 +1,8 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.deps import (
     ROLE_ADMIN,
@@ -85,35 +85,24 @@ def list_invitations(
     scoped_branch_id = enforce_branch_access(current, branch_id)
     scoped_emp_id = enforce_employee_access(current, employee_id)
 
-    stmt = (
-        select(Invitation)
-        .join(Invitation.customer)
-        .options(
-            joinedload(Invitation.event),
-            joinedload(Invitation.customer),
-            joinedload(Invitation.inviting_employee),
-            joinedload(Invitation.inviting_branch),
-            joinedload(Invitation.attendance_records),
-        )
-    )
+    id_stmt = select(Invitation.id).join(Invitation.customer)
     if not include_inactive:
-        stmt = stmt.where(Invitation.is_active.is_(True), Customer.is_active.is_(True))
-
+        id_stmt = id_stmt.where(Invitation.is_active.is_(True), Customer.is_active.is_(True))
     if event_id is not None:
-        stmt = stmt.where(Invitation.event_id == event_id)
+        id_stmt = id_stmt.where(Invitation.event_id == event_id)
     if scoped_branch_id is not None:
-        stmt = stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
+        id_stmt = id_stmt.where(Invitation.inviting_branch_id == scoped_branch_id)
     if scoped_emp_id is not None:
-        stmt = stmt.where(Invitation.inviting_employee_id == scoped_emp_id)
+        id_stmt = id_stmt.where(Invitation.inviting_employee_id == scoped_emp_id)
     if invitation_status:
-        stmt = stmt.where(Invitation.invitation_status == invitation_status)
+        id_stmt = id_stmt.where(Invitation.invitation_status == invitation_status)
     if match_status:
-        stmt = stmt.where(Invitation.match_status == match_status)
+        id_stmt = id_stmt.where(Invitation.match_status == match_status)
     if source:
-        stmt = stmt.where(Invitation.source == source)
+        id_stmt = id_stmt.where(Invitation.source == source)
     if search:
         q = f"%{search.strip()}%"
-        stmt = stmt.where(
+        id_stmt = id_stmt.where(
             or_(
                 Customer.customer_name.ilike(q),
                 Customer.external_customer_id.ilike(q),
@@ -122,10 +111,37 @@ def list_invitations(
             )
         )
 
-    rows = list(db.execute(stmt.order_by(Invitation.id.desc())).unique().scalars().all())
-    total = len(rows)
+    filtered_sq = id_stmt.subquery()
+    total = db.execute(select(func.count()).select_from(filtered_sq)).scalar_one()
     start = (page - 1) * page_size
-    sliced = rows[start : start + page_size]
+    page_ids = list(
+        db.execute(
+            id_stmt.order_by(Invitation.id.desc()).offset(start).limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+
+    if page_ids:
+        sliced = list(
+            db.execute(
+                select(Invitation)
+                .options(
+                    selectinload(Invitation.event),
+                    selectinload(Invitation.customer),
+                    selectinload(Invitation.inviting_employee),
+                    selectinload(Invitation.inviting_branch),
+                    selectinload(Invitation.attendance_records),
+                )
+                .where(Invitation.id.in_(page_ids))
+                .order_by(Invitation.id.desc())
+            )
+            .scalars()
+            .all()
+        )
+    else:
+        sliced = []
+
     return PaginatedResponse(
         items=[_to_invitation_out(i) for i in sliced],
         total=total,

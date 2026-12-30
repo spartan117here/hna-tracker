@@ -1,8 +1,8 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.deps import (
     ROLE_ADMIN,
@@ -131,40 +131,34 @@ def list_customers(
     if current.is_salesperson_scoped and inviting_employee_id is not None and inviting_employee_id != current.employee_id:
         raise ForbiddenException("Cannot query another salesperson's customers")
 
-    stmt = select(Customer).options(
-        joinedload(Customer.invitations).joinedload(Invitation.event),
-        joinedload(Customer.invitations).joinedload(Invitation.inviting_employee),
-        joinedload(Customer.invitations).joinedload(Invitation.inviting_branch),
-        joinedload(Customer.invitations).joinedload(Invitation.attendance_records),
-        joinedload(Customer.invitations).joinedload(Invitation.followups).joinedload(Followup.followup_type),
-        joinedload(Customer.invitations).joinedload(Invitation.followups).joinedload(Followup.employee),
-    )
+    id_stmt = select(Customer.id)
 
     if not include_inactive:
-        stmt = stmt.where(Customer.is_active.is_(True))
+        id_stmt = id_stmt.where(Customer.is_active.is_(True))
 
     joined_inv = False
     if current.is_branch_scoped or current.is_salesperson_scoped:
-        stmt = _apply_scope_filter(stmt, current, include_inactive=include_inactive)
+        id_stmt = _apply_scope_filter(id_stmt, current, include_inactive=include_inactive)
         joined_inv = True
 
     if source or inviting_employee_id is not None or branch_id is not None:
         if not joined_inv:
-            stmt = stmt.join(Customer.invitations)
+            id_stmt = id_stmt.join(Customer.invitations)
             if not include_inactive:
-                stmt = stmt.where(Invitation.is_active.is_(True))
+                id_stmt = id_stmt.where(Invitation.is_active.is_(True))
+            joined_inv = True
         if source:
-            stmt = stmt.where(Invitation.source == source)
+            id_stmt = id_stmt.where(Invitation.source == source)
         if inviting_employee_id is not None:
-            stmt = stmt.where(Invitation.inviting_employee_id == inviting_employee_id)
+            id_stmt = id_stmt.where(Invitation.inviting_employee_id == inviting_employee_id)
         if branch_id is not None:
-            stmt = stmt.where(Invitation.inviting_branch_id == branch_id)
+            id_stmt = id_stmt.where(Invitation.inviting_branch_id == branch_id)
 
     if customer_category:
-        stmt = stmt.where(Customer.customer_category == customer_category)
+        id_stmt = id_stmt.where(Customer.customer_category == customer_category)
     if search:
         q = f"%{search.strip()}%"
-        stmt = stmt.where(
+        id_stmt = id_stmt.where(
             or_(
                 Customer.customer_name.ilike(q),
                 Customer.external_customer_id.ilike(q),
@@ -172,10 +166,44 @@ def list_customers(
             )
         )
 
-    rows = list(db.execute(stmt.order_by(Customer.id.desc())).unique().scalars().all())
-    total = len(rows)
+    if joined_inv:
+        id_stmt = id_stmt.distinct()
+
+    filtered_ids_sq = id_stmt.subquery()
+    total = db.execute(select(func.count()).select_from(filtered_ids_sq)).scalar_one()
     start = (page - 1) * page_size
-    sliced = rows[start : start + page_size]
+    page_ids = list(
+        db.execute(
+            select(filtered_ids_sq.c.id)
+            .order_by(filtered_ids_sq.c.id.desc())
+            .offset(start)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+
+    if page_ids:
+        sliced = list(
+            db.execute(
+                select(Customer)
+                .options(
+                    selectinload(Customer.invitations).selectinload(Invitation.event),
+                    selectinload(Customer.invitations).selectinload(Invitation.inviting_employee),
+                    selectinload(Customer.invitations).selectinload(Invitation.inviting_branch),
+                    selectinload(Customer.invitations).selectinload(Invitation.attendance_records),
+                    selectinload(Customer.invitations).selectinload(Invitation.followups).selectinload(Followup.followup_type),
+                    selectinload(Customer.invitations).selectinload(Invitation.followups).selectinload(Followup.employee),
+                )
+                .where(Customer.id.in_(page_ids))
+                .order_by(Customer.id.desc())
+            )
+            .scalars()
+            .all()
+        )
+    else:
+        sliced = []
+
     return PaginatedResponse(
         items=[_to_customer_out(c, include_inactive=include_inactive) for c in sliced],
         total=total,

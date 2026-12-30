@@ -170,8 +170,11 @@ def _run_reconcile_cycle(
     *,
     sheets_client: Optional[SheetsClientProtocol] = None,
     leader_lock: Optional[_PostgresSchedulerLeaderLock] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Run one background reconciliation sweep with per-source transaction & failure isolation."""
+    if stop_event is not None and stop_event.is_set():
+        return {"leader": False, "sources_checked": 0, "succeeded": [], "failed": {}}
     if leader_lock is not None and not leader_lock.acquire_or_verify():
         return {"leader": False, "sources_checked": 0, "succeeded": [], "failed": {}}
 
@@ -197,6 +200,8 @@ def _run_reconcile_cycle(
     succeeded: list[int] = []
     failed: Dict[int, str] = {}
     for sid in source_ids:
+        if stop_event is not None and stop_event.is_set():
+            break
         with sf() as src_db:
             try:
                 reconcile_source(
@@ -261,6 +266,7 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
 
         reconcile_task: asyncio.Task | None = None
         leader_lock: _PostgresSchedulerLeaderLock | None = None
+        stop_event = threading.Event()
         if (
             run_startup_seed
             and cfg.GOOGLE_SHEETS_SYNC_ENABLED
@@ -271,14 +277,21 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
 
             async def _reconcile_loop() -> None:
                 interval = max(30, cfg.GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS)
-                while True:
+                while not stop_event.is_set():
                     await asyncio.sleep(interval)
-                    await asyncio.to_thread(_run_reconcile_cycle, leader_lock=leader_lock)
+                    if stop_event.is_set():
+                        break
+                    await asyncio.to_thread(
+                        _run_reconcile_cycle,
+                        leader_lock=leader_lock,
+                        stop_event=stop_event,
+                    )
 
             reconcile_task = asyncio.create_task(_reconcile_loop())
         try:
             yield
         finally:
+            stop_event.set()
             if reconcile_task is not None:
                 reconcile_task.cancel()
                 try:
@@ -287,6 +300,12 @@ def create_app(run_startup_seed: bool = True) -> FastAPI:
                     pass
             if leader_lock is not None:
                 leader_lock.release()
+            try:
+                client = get_google_sheets_client()
+                if hasattr(client, "close"):
+                    client.close()
+            except Exception:
+                pass
 
     app = FastAPI(
         title=cfg.APP_NAME,

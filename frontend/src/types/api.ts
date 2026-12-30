@@ -443,11 +443,62 @@ export interface WorksheetSnapshot {
   last_error_message?: string | null;
   section_a_present: boolean;
   section_a_title?: string | null;
+  section_a_sheet_banners?: string[];
   section_a_header_row?: number | null;
   section_a_columns: WorksheetSectionAColumn[];
   section_a_rows: WorksheetSectionARow[];
   section_a_totals?: WorksheetSectionARow | null;
-  section_b_meta: Record<string, unknown>;
+  section_b_meta: {
+    title?: string | null;
+    header_row?: number;
+    data_start_row?: number;
+    columns?: WorksheetSectionBColumn[];
+    non_empty_row_count?: number;
+  } & Record<string, unknown>;
+}
+
+export interface WorksheetSectionBColumn {
+  column_letter: string;
+  column_index: number;
+  header: string;
+  key: string;
+}
+
+export interface WorksheetSectionBCell {
+  coordinate: string;
+  value?: string | null;
+  display_value?: string | null;
+  formula?: string | null;
+  value_type: string;
+}
+
+export interface WorksheetSectionBRow {
+  row_number: number;
+  cells: Record<string, WorksheetSectionBCell>;
+}
+
+export interface WorksheetSectionBResponse {
+  has_snapshot: boolean;
+  source_id?: number | null;
+  snapshot_id?: number | null;
+  revision_number: number;
+  spreadsheet_title?: string | null;
+  worksheet_name?: string | null;
+  used_range?: string | null;
+  captured_at?: string | null;
+  last_synced_at?: string | null;
+  last_sync_status?: string | null;
+  last_error_message?: string | null;
+  section_b_title?: string | null;
+  header_row?: number | null;
+  data_start_row?: number | null;
+  columns: WorksheetSectionBColumn[];
+  source_options: string[];
+  items: WorksheetSectionBRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
 }
 
 export interface DashboardResponse {

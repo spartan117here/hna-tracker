@@ -8,6 +8,7 @@ export function invalidateHnaOperationalQueries(qc: QueryClient): void {
   const keys = [
     ["dashboard"],
     ["sheets-snapshot"],
+    ["sheets-section-b"],
     ["dashboard-invitations"],
     ["report"],
     ["events"],

@@ -374,44 +374,44 @@ def test_real_time_google_sheets_lifecycle_initial_approval_webhooks_soft_delete
     db_session.refresh(failed_log)
     assert failed_log.retry_status == "retried_succeeded"
 
-    # 9. Manual UI edit marks SheetRowState.manually_protected -> sheet sync skips silent overwrite
+    # 9. Single source of truth (sheet_wins): app updates never set manually_protected for guest_tracker
+    # and subsequent Google Sheet webhook cleanly overwrites with authoritative Sheet values.
     upd_cust = client.patch(
         f"/api/v1/customers/{cust1.id}",
         headers=hdrs,
-        json={"customer_name": "Meenakshi Corrected In App", "gold_weight": "1350.000"},
+        json={"customer_name": "Temporary App Override", "gold_weight": "1350.000"},
     )
     assert upd_cust.status_code == 200
     state1 = db_session.execute(
         select(SheetRowState).where(SheetRowState.sync_source_id == source_id, SheetRowState.business_key == "GS-CUST-001")
     ).scalar_one()
-    assert state1.manually_protected is True
+    assert state1.manually_protected is False
 
-    # Incoming sheet edit with different name/weight is skipped (conflict preserved)
-    conflict_wh = client.post(
+    sheet_authoritative_wh = client.post(
         "/api/v1/sheets-sync/webhook",
         headers={"X-HNA-Webhook-Secret": secret},
         json={
             "spreadsheet_id": ss_id,
             "worksheet_name": "Guest Tracker",
             "trigger_type": "edit",
-            "delivery_id": "manual-conflict-check-1",
+            "delivery_id": "sheet-authoritative-check-1",
             "edited_rows": [
                 {
                     "row_number": 24,
                     "values": {
                         "B::Cust ID": "GS-CUST-001",
-                        "C::Customers Name": "Old Sheet Name Overwrite Attempt",
+                        "C::Customers Name": "Meenakshi Sundaram",
                         "F::Source": "Chromepet",
-                        "H::Gold - Weight": "111.000",
+                        "H::Gold - Weight": "1200.500",
                     },
                 }
             ],
         },
     )
-    assert conflict_wh.status_code == 200
+    assert sheet_authoritative_wh.status_code == 200
     db_session.refresh(cust1)
-    assert cust1.customer_name == "Meenakshi Corrected In App"
-    assert cust1.gold_weight == Decimal("1350.000")
+    assert cust1.customer_name == "Meenakshi Sundaram"
+    assert cust1.gold_weight == Decimal("1200.500")
 
     # 10. Deleting GS-CUST-001 from sheet triggers scheduled reconciliation -> soft-deactivates without deleting Purchase!
     fake_client.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = _guest_tracker_grid([
@@ -539,7 +539,7 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
     inv2 = db_session.execute(select(Invitation).where(Invitation.customer_id == cust2.id)).scalar_one()
     inv3 = db_session.execute(select(Invitation).where(Invitation.customer_id == cust3.id)).scalar_one()
 
-    # 1. Manual employee resolution protects GS-PROT-01
+    # 1. App employee resolution does NOT lock guest_tracker against future Google Sheet updates
     res_emp = client.post(
         f"/api/v1/invitations/{inv1.id}/resolve-employee",
         headers=hdrs,
@@ -549,9 +549,9 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
     st1 = db_session.execute(
         select(SheetRowState).where(SheetRowState.sync_source_id == src["id"], SheetRowState.business_key == "GS-PROT-01")
     ).scalar_one()
-    assert st1.manually_protected is True
+    assert st1.manually_protected is False
 
-    # 2. Manual attendance upsert protects GS-PROT-02 from subsequent sheet overwrites
+    # 2. App attendance upsert does NOT prevent subsequent Google Sheet updates from applying
     att_resp = client.put(
         "/api/v1/attendance",
         headers=hdrs,
@@ -567,8 +567,11 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
     st2 = db_session.execute(
         select(SheetRowState).where(SheetRowState.sync_source_id == src["id"], SheetRowState.business_key == "GS-PROT-02")
     ).scalar_one()
-    assert st2.manually_protected is True
+    assert st2.manually_protected is False
 
+    fake_client.spreadsheets[ss_id]["sheets"]["Guest Tracker"][24] = [
+        None, "GS-PROT-02", "Attendance Guard Guest", "9840100102", "New HNI", "Chromepet", "Arjun Nair", "200", "0", "0", "No-show", "Evening", None, None
+    ]
     wh_att_overwrite = client.post(
         "/api/v1/sheets-sync/webhook",
         headers={"X-HNA-Webhook-Secret": secret},
@@ -592,14 +595,14 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
         },
     )
     assert wh_att_overwrite.status_code == 200
-    assert wh_att_overwrite.json()["rows_updated"] == 0
+    assert wh_att_overwrite.json()["rows_updated"] == 1
     db_session.expire_all()
     att2 = db_session.execute(
         select(EventAttendance).where(EventAttendance.invitation_id == inv2.id, EventAttendance.event_date == event.start_date)
     ).scalar_one()
-    assert att2.attendance_status == "Attended"
+    assert att2.attendance_status == "No-show"
 
-    # 3. Manual follow-up creation protects GS-PROT-03 status from subsequent sheet overwrites
+    # 3. App follow-up creation does NOT block subsequent Google Sheet updates either
     fu_resp = client.post(
         "/api/v1/followups",
         headers=hdrs,
@@ -616,8 +619,11 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
     st3 = db_session.execute(
         select(SheetRowState).where(SheetRowState.sync_source_id == src["id"], SheetRowState.business_key == "GS-PROT-03")
     ).scalar_one()
-    assert st3.manually_protected is True
+    assert st3.manually_protected is False
 
+    fake_client.spreadsheets[ss_id]["sheets"]["Guest Tracker"][25] = [
+        None, "GS-PROT-03", "Followup Guard Guest", "9840100103", "New HNI", "Chromepet", "Arjun Nair", "999", "0", "0", None, None, None, None
+    ]
     wh_fu_overwrite = client.post(
         "/api/v1/sheets-sync/webhook",
         headers={"X-HNA-Webhook-Secret": secret},
@@ -641,9 +647,9 @@ def test_manual_edit_protection_for_attendance_followups_resolve_and_multi_row_c
         },
     )
     assert wh_fu_overwrite.status_code == 200
-    assert wh_fu_overwrite.json()["rows_updated"] == 0
+    assert wh_fu_overwrite.json()["rows_updated"] == 1
     db_session.expire_all()
-    assert db_session.get(Customer, cust3.id).gold_weight == Decimal("300.000")
+    assert db_session.get(Customer, cust3.id).gold_weight == Decimal("999.000")
 
     # 4. Clearing multiple rows at once triggers safe remove_row reconciliation without deleting active remaining row
     fake_client.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = _guest_tracker_grid([
@@ -1228,7 +1234,7 @@ def test_backend_managed_config_locks_frontend_endpoints_validates_startup_and_p
     assert st_resp.json()["sources"] == []
     rev_resp = client.get("/api/v1/sheets-sync/live-revision", headers=user_hdrs)
     assert rev_resp.status_code == 200
-    assert rev_resp.json()["poll_interval_seconds"] == 30
+    assert rev_resp.json()["poll_interval_seconds"] == 15
 
     # 2. Seed existing persisted source matching HNA_GOOGLE_* env vars
     ss_id = "1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM"
@@ -1293,8 +1299,8 @@ def test_backend_managed_config_locks_frontend_endpoints_validates_startup_and_p
     monkeypatch.setenv("HNA_GOOGLE_SPREADSHEET_ID", ss_id)
     get_settings.cache_clear()
 
-    # 3. Blank sheet cells on update must NOT wipe valid metal weights, mobile, category, or time slots;
-    # duplicate Cust ID rows in sheet snapshot are safely skipped without duplicating customers
+    # 3. Under single-source-of-truth (sheet_wins), clearing optional cells in Google Sheet clears stale DB values;
+    # duplicate Cust ID rows and completely blank rows are handled cleanly without creating duplicates.
     fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = _guest_tracker_grid([
         ["MGT-001", "Original Customer Updated", "", "", "Chromepet", "Anand Kumar", "", "", "", "Attended", "", "", ""],
         ["MGT-001", "Duplicate Paste Row Ignored", "9840999999", "Other", "Padi", "Anand Kumar", "999", "9", "9", "", "", "", ""],
@@ -1311,15 +1317,15 @@ def test_backend_managed_config_locks_frontend_endpoints_validates_startup_and_p
 
     cust = db_session.execute(select(Customer).where(Customer.external_customer_id == "MGT-001")).scalar_one()
     assert cust.customer_name == "Original Customer Updated"
-    assert cust.mobile_number == "9840900001"
-    assert cust.customer_category == "New HNI"
-    assert cust.gold_weight == Decimal("150.000")
-    assert cust.diamond_cts == Decimal("3.500")
-    assert cust.silver_weight == Decimal("20.000")
+    assert cust.mobile_number is None
+    assert cust.customer_category is None
+    assert cust.gold_weight == Decimal("0.000")
+    assert cust.diamond_cts == Decimal("0.000")
+    assert cust.silver_weight == Decimal("0.000")
     att = db_session.execute(
         select(EventAttendance).join(Invitation).where(Invitation.customer_id == cust.id)
     ).scalar_one()
-    assert att.time_slot == "Morning"
+    assert att.time_slot is None
 
     dup_logs = db_session.execute(
         select(SheetSyncRowLog).where(SheetSyncRowLog.error_code == "DUPLICATE_IN_SHEET")
@@ -1644,6 +1650,158 @@ def test_full_worksheet_snapshot_d7_formulas_cleared_cells_and_atomic_rollback(
     ).scalars().all()
     assert len(rev1_cells) == 0
     assert len(rev7_cells) > 0
+
+
+def test_section_a_and_b_dynamic_columns_header_renames_and_section_b_endpoint(
+    client, db_session, sheets_env
+):
+    secret = sheets_env
+    hdrs = auth_headers(client)
+    ops_hdrs = ops_headers(client, secret)
+    chromepet = db_session.execute(select(Branch).where(Branch.branch_code == "CHR")).scalar_one()
+    db_session.add(
+        Employee(
+            employee_code="EMP-DYN-1",
+            employee_name="Kavitha Ramesh",
+            normalized_name="kavitha ramesh",
+            current_branch_id=chromepet.id,
+            is_active=True,
+        )
+    )
+    db_session.commit()
+
+    ss_id = "1X11t4N_eX6DNosv3LIugFzVMtlQzK5GrUQsFxMJt6VM"
+    unformatted: List[List[Any]] = [[] for _ in range(22)]
+    formulas: List[List[Any]] = [[] for _ in range(22)]
+    unformatted[1] = ["", "Pothys Swarna Mahal HNI Invite Tracker"]
+    unformatted[2] = ["", "Customers Tracker"]
+    unformatted[4] = ["", "Invite progress by source"]
+    unformatted[5] = ["", "Source", "Invite target", "Personal Invitation", "Confirmed Cust", "Gold -  Weight", "Diamond - Cts"]
+    unformatted[6] = ["", "Chromepet", 300, 123, 0, 100.5, 2.0]
+    unformatted[19] = ["", "Total", 300, 123, 0, 100.5, 2.0]
+    formulas[19] = ["", "Total", 300, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"]
+    unformatted[21] = ["", "Customers list"]
+    unformatted.append([
+        None,
+        "Cust ID",
+        "Customers Name",
+        "Mobile number",
+        "Cust Category",
+        "Source",
+        "Cust Invite person",
+        "Gold -  Weight",
+        "Diamond - Cts",
+        "Silver - Weight",
+        "Feb 6th ",
+        "M/A/E (Morning/Afternoon/Evening)",
+        "Feb 7th ",
+        "M/A/E (Morning/Afternoon/Evening)",
+    ])
+    unformatted.append([None, "DYN-001", "Aravind Swami", "9840123456", "New HNI", "Chromepet", "Kavitha Ramesh", 50, 0, 10, "Attended", "Morning", None, None])
+
+    fake = FakeGoogleSheetsClient({
+        ss_id: {"title": "PSM HNI Invite Tracker", "sheets": {"Guest Tracker": unformatted}, "formulas": {"Guest Tracker": formulas}}
+    })
+    set_google_sheets_client_override(fake)
+
+    insp = client.post(
+        "/api/v1/sheets-sync/inspect",
+        headers=ops_hdrs,
+        json={"spreadsheet_id": ss_id, "worksheet_name": "Guest Tracker", "entity_type": "guest_tracker"},
+    ).json()
+    src = client.post(
+        "/api/v1/sheets-sync/sources",
+        headers=ops_hdrs,
+        json={
+            "name": "PSM Dynamic Test",
+            "spreadsheet_id": ss_id,
+            "worksheet_name": "Guest Tracker",
+            "entity_type": "guest_tracker",
+            "header_row_index": 23,
+            "data_start_row": 24,
+            "column_mapping": insp["suggested_mapping"],
+        },
+    ).json()
+    assert src["conflict_policy"] == "sheet_wins"
+    assert client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-preview", headers=ops_hdrs).status_code == 200
+    assert client.post(f"/api/v1/sheets-sync/sources/{src['id']}/initial-approve", headers=ops_hdrs).status_code == 200
+
+    # Verify nearest Section A title (Row 5) & top banners + Section B endpoint initially
+    snap1 = client.get("/api/v1/sheets-sync/snapshot", headers=hdrs).json()
+    assert snap1["section_a_title"] == "Invite progress by source"
+    assert "Pothys Swarna Mahal HNI Invite Tracker" in snap1["section_a_sheet_banners"]
+    sb1 = client.get("/api/v1/sheets-sync/section-b", headers=hdrs).json()
+    assert sb1["section_b_title"] == "Customers list"
+    assert len(sb1["columns"]) == 13
+    assert sb1["total"] == 1
+    assert sb1["items"][0]["cells"]["B"]["display_value"] == "DYN-001"
+    assert sb1["items"][0]["cells"]["I"]["display_value"] == "0"  # Literal 0 preserved cleanly
+
+    # Now rename headers, add a column in Section A (Walk-ins), remove Diamond-Cts,
+    # rename Section B headers (Client Code, Guest Full Name), and add Section B Column O (City)
+    unformatted2: List[List[Any]] = [[] for _ in range(22)]
+    formulas2: List[List[Any]] = [[] for _ in range(22)]
+    unformatted2[4] = ["", "Invite progress by source"]
+    unformatted2[5] = ["", "Source", "Invite target", "Personal Invites", "Confirmed Cust", "Gold -  Weight", "Walk-ins"]
+    unformatted2[6] = ["", "Chromepet", 350, 150, 10, 120, 14]
+    unformatted2[19] = ["", "Total", 350, 150, 10, 120, 14]
+    formulas2[19] = ["", "Total", 350, "=SUM(D7:D19)", "=SUM(E7:E19)", "=SUM(F7:F19)", "=SUM(G7:G19)"]
+    unformatted2[21] = ["", "Customers list"]
+    unformatted2.append([
+        None,
+        "Client Code",       # B renamed in place!
+        "Guest Full Name",   # C renamed in place!
+        "Mobile number",
+        "Cust Category",
+        "Source",
+        "Cust Invite person",
+        "Gold -  Weight",
+        "Diamond - Cts",
+        "Silver - Weight",
+        "Feb 6th ",
+        "M/A/E (Morning/Afternoon/Evening)",
+        "Feb 7th ",
+        "M/A/E (Morning/Afternoon/Evening)",
+        "City",              # O added!
+    ])
+    unformatted2.append([None, "DYN-001", "Aravind Swami Jr", "9840123456", "VIP", "Chromepet", "Kavitha Ramesh", 75, "", 10, "Attended", "Morning", None, None, "Chennai"])
+
+    fake.spreadsheets[ss_id]["sheets"]["Guest Tracker"] = unformatted2
+    fake.spreadsheets[ss_id]["formulas"] = {"Guest Tracker": formulas2}
+
+    rec = client.post("/api/v1/sheets-sync/reconcile-scheduled", headers={"X-HNA-Webhook-Secret": secret}, json={})
+    assert rec.status_code == 200
+    assert rec.json()["results"][0]["status"] == "completed"
+
+    snap2 = client.get("/api/v1/sheets-sync/snapshot", headers=hdrs).json()
+    col_labels_a = [c["label"] for c in snap2["section_a_columns"]]
+    assert col_labels_a == ["Source", "Invite target", "Personal Invites", "Confirmed Cust", "Gold - Weight", "Walk-ins"]
+    assert "Diamond - Cts" not in col_labels_a
+    assert snap2["section_a_rows"][0]["cells"]["walk_ins"]["value"] == 14
+    assert snap2["section_a_totals"]["cells"]["walk_ins"]["formula"] == "=SUM(G7:G19)"
+
+    sb2 = client.get("/api/v1/sheets-sync/section-b", headers=hdrs).json()
+    col_headers_b = [c["header"] for c in sb2["columns"]]
+    assert col_headers_b[0] == "Client Code"
+    assert col_headers_b[1] == "Guest Full Name"
+    assert col_headers_b[-1] == "City"
+    assert sb2["items"][0]["cells"]["O"]["display_value"] == "Chennai"
+    assert "I" not in sb2["items"][0]["cells"]  # Cleared Diamond cell is blank, not old 0
+
+    # Underlying Customer mapping stayed intact across renamed headers!
+    cust = db_session.execute(select(Customer).where(Customer.external_customer_id == "DYN-001")).scalar_one()
+    assert cust.customer_name == "Aravind Swami Jr"
+    assert cust.gold_weight == Decimal("75.000")
+
+    # Search, source filter, CSV & XLSX exports reflect exact live Section B columns
+    assert client.get("/api/v1/sheets-sync/section-b?search=Chennai", headers=hdrs).json()["total"] == 1
+    assert client.get("/api/v1/sheets-sync/section-b?source=Chromepet", headers=hdrs).json()["total"] == 1
+    assert client.get("/api/v1/sheets-sync/section-b?source=Padi", headers=hdrs).json()["total"] == 0
+    csv_resp = client.get("/api/v1/sheets-sync/section-b?export=csv", headers=hdrs)
+    assert csv_resp.status_code == 200
+    assert "Client Code,Guest Full Name" in csv_resp.text
+    assert "City" in csv_resp.text
+    assert client.get("/api/v1/sheets-sync/section-b?export=xlsx", headers=hdrs).status_code == 200
 
 
 

@@ -1,14 +1,24 @@
 import base64
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
+from urllib.parse import quote
 
+import google.auth.transport.requests as google_auth_requests
+from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
+from requests.adapters import HTTPAdapter
+
+try:
+    from googleapiclient.errors import HttpError
+except ImportError:  # pragma: no cover - optional fallback if googleapiclient is removed
+    class HttpError(Exception):  # type: ignore[no-redef]
+        pass
 
 from app.core.config import get_settings
 from app.core.exceptions import BadRequestException
@@ -16,7 +26,27 @@ from app.core.exceptions import BadRequestException
 logger = logging.getLogger("hna.google_sheets")
 
 SHEETS_READONLY_SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+_SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 _SPREADSHEET_URL_REGEX = re.compile(r"/spreadsheets/d/([A-Za-z0-9\-_]+)")
+
+
+def _col_letter(col_idx_1based: int) -> str:
+    res = ""
+    n = max(1, int(col_idx_1based))
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        res = chr(65 + rem) + res
+    return res
+
+
+class _SheetsApiHttpError(Exception):
+    """Lightweight HTTP error container for direct Sheets REST responses."""
+
+    def __init__(self, status_code: int, content: bytes | str = b"", reason: str = "") -> None:
+        self.status_code = status_code
+        self.content = content
+        self.reason = reason
+        super().__init__(f"Google Sheets API HTTP {status_code}: {reason}")
 
 
 def extract_spreadsheet_id(raw_value: str) -> str:
@@ -37,7 +67,7 @@ def extract_spreadsheet_id(raw_value: str) -> str:
     return cleaned
 
 
-def _extract_google_error_summary(exc: HttpError) -> tuple[str, str]:
+def _extract_google_error_summary(exc: Exception) -> tuple[str, str]:
     raw_content = getattr(exc, "content", None)
     if raw_content:
         try:
@@ -47,7 +77,9 @@ def _extract_google_error_summary(exc: HttpError) -> tuple[str, str]:
             return str(err_obj.get("status", "")), str(err_obj.get("message", "")).strip()
         except Exception:
             pass
-    return "", str(getattr(exc, "_get_reason", lambda: "")() or "").strip()
+    reason_fn = getattr(exc, "_get_reason", None)
+    reason = reason_fn() if callable(reason_fn) else getattr(exc, "reason", "")
+    return "", str(reason or "").strip()
 
 
 class SheetsClientProtocol(Protocol):
@@ -148,10 +180,27 @@ def _parse_service_account_info() -> tuple[Optional[Dict[str, Any]], str]:
 
 
 class GoogleSheetsClient:
-    """Thread-safe Google Sheets API v4 reader using Service Account credentials and retry backoff."""
+    """Thread-safe Google Sheets API v4 reader using direct REST AuthorizedSession and retry backoff."""
 
-    def __init__(self, max_retries: int = 3) -> None:
+    def __init__(self, max_retries: int = 3, request_timeout: tuple[float, float] = (10.0, 30.0)) -> None:
         self.max_retries = max_retries
+        self.request_timeout = request_timeout
+        self._session_lock = threading.Lock()
+        self._session: Optional[AuthorizedSession] = None
+        self._creds: Optional[service_account.Credentials] = None
+        self._session_fingerprint: Optional[str] = None
+
+    def close(self) -> None:
+        """Close the cached AuthorizedSession cleanly."""
+        with self._session_lock:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                except Exception:
+                    pass
+                self._session = None
+                self._creds = None
+                self._session_fingerprint = None
 
     def is_configured(self) -> bool:
         try:
@@ -184,24 +233,78 @@ class GoogleSheetsClient:
                 "sync_enabled": bool(settings.GOOGLE_SHEETS_SYNC_ENABLED),
             }
 
-    def _build_service(self):
+    def _get_session(self, *, force_refresh: bool = False) -> AuthorizedSession:
         info, _ = _parse_service_account_info()
         if not info:
             raise BadRequestException(
                 "Google Service Account credentials are not configured. "
                 "Set GOOGLE_SERVICE_ACCOUNT_JSON or GOOGLE_SERVICE_ACCOUNT_FILE and share the spreadsheet with the service account."
             )
-        creds = service_account.Credentials.from_service_account_info(info, scopes=SHEETS_READONLY_SCOPES)
-        return build("sheets", "v4", credentials=creds, cache_discovery=False)
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "client_email": info.get("client_email"),
+                    "private_key_id": info.get("private_key_id"),
+                    "private_key": info.get("private_key"),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        with self._session_lock:
+            if self._session is None or self._session_fingerprint != fingerprint:
+                if self._session is not None:
+                    try:
+                        self._session.close()
+                    except Exception:
+                        pass
+                creds = service_account.Credentials.from_service_account_info(info, scopes=SHEETS_READONLY_SCOPES)
+                session = AuthorizedSession(creds)
+                adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+                session.mount("https://", adapter)
+                self._creds = creds
+                self._session = session
+                self._session_fingerprint = fingerprint
+            elif force_refresh and self._creds is not None:
+                self._creds.refresh(google_auth_requests.Request())
+            elif self._creds is not None and not self._creds.valid:
+                self._creds.refresh(google_auth_requests.Request())
+            return self._session
+
+    def _request_json(
+        self,
+        path: str,
+        *,
+        params: Optional[Dict[str, str]] = None,
+        context: str = "sheets_api",
+        target: str = "",
+    ) -> Dict[str, Any]:
+        url = f"{_SHEETS_API_BASE}/{path}"
+        refreshed_once = False
+
+        def _call() -> Dict[str, Any]:
+            nonlocal refreshed_once
+            session = self._get_session(force_refresh=refreshed_once)
+            resp = session.get(url, params=params, timeout=self.request_timeout)
+            if resp.status_code == 401 and not refreshed_once:
+                refreshed_once = True
+                raise _SheetsApiHttpError(401, resp.content, resp.reason or "Unauthorized")
+            if resp.status_code >= 400:
+                raise _SheetsApiHttpError(resp.status_code, resp.content, resp.reason or "")
+            return resp.json()
+
+        return self._execute_with_retry(_call, context=context, target=target)
 
     def _execute_with_retry(self, fn, *, context: str = "sheets_api", target: str = ""):
         last_exc: Optional[Exception] = None
         for attempt in range(self.max_retries):
             try:
                 return fn()
-            except HttpError as exc:
-                status_code = getattr(exc.resp, "status", None)
-                if status_code in {429, 500, 502, 503, 504} and attempt < self.max_retries - 1:
+            except (_SheetsApiHttpError, HttpError) as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code is None:
+                    status_code = getattr(getattr(exc, "resp", None), "status", None)
+                if status_code in {401, 429, 500, 502, 503, 504} and attempt < self.max_retries - 1:
                     time.sleep(0.5 * (2**attempt))
                     last_exc = exc
                     continue
@@ -248,16 +351,12 @@ class GoogleSheetsClient:
 
     def get_spreadsheet_metadata(self, spreadsheet_id: str) -> Dict[str, Any]:
         sid = extract_spreadsheet_id(spreadsheet_id)
-        service = self._build_service()
-
-        def _call():
-            return (
-                service.spreadsheets()
-                .get(spreadsheetId=sid, fields="spreadsheetId,properties/title,sheets(properties(sheetId,title,gridProperties))")
-                .execute()
-            )
-
-        meta = self._execute_with_retry(_call, context="spreadsheet_metadata", target=sid)
+        meta = self._request_json(
+            quote(sid, safe=""),
+            params={"fields": "spreadsheetId,properties/title,sheets(properties(sheetId,title,gridProperties))"},
+            context="spreadsheet_metadata",
+            target=sid,
+        )
         sheets = []
         for s in meta.get("sheets", []):
             props = s.get("properties", {})
@@ -286,17 +385,12 @@ class GoogleSheetsClient:
             raise BadRequestException("worksheet_name is required")
         escaped_ws = ws.replace("'", "''")
         target_range = f"'{escaped_ws}'!{value_range}" if value_range else f"'{escaped_ws}'"
-        service = self._build_service()
-
-        def _call():
-            return (
-                service.spreadsheets()
-                .values()
-                .get(spreadsheetId=sid, range=target_range, valueRenderOption="UNFORMATTED_VALUE")
-                .execute()
-            )
-
-        resp = self._execute_with_retry(_call, context="worksheet_range", target=target_range)
+        resp = self._request_json(
+            f"{quote(sid, safe='')}/values/{quote(target_range, safe='')}",
+            params={"valueRenderOption": "UNFORMATTED_VALUE", "fields": "range,values"},
+            context="worksheet_range",
+            target=target_range,
+        )
         return resp.get("values", [])
 
     def get_sheet_snapshot(
@@ -305,56 +399,79 @@ class GoogleSheetsClient:
         worksheet_name: str,
         value_range: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Fetch full used-range worksheet values: UNFORMATTED_VALUE, FORMATTED_VALUE, and FORMULA."""
+        """Fetch bounded worksheet values: UNFORMATTED_VALUE, FORMATTED_VALUE, and FORMULA."""
         sid = extract_spreadsheet_id(spreadsheet_id)
         ws = (worksheet_name or "").strip()
         if not ws:
             raise BadRequestException("worksheet_name is required")
         escaped_ws = ws.replace("'", "''")
         target_range = f"'{escaped_ws}'!{value_range}" if value_range else f"'{escaped_ws}'"
-        service = self._build_service()
 
         meta = self.get_spreadsheet_metadata(sid)
         spreadsheet_title = meta.get("title")
+        encoded_sid = quote(sid, safe="")
 
-        def _fetch_render(render_option: str) -> Dict[str, Any]:
-            def _call():
-                return (
-                    service.spreadsheets()
-                    .values()
-                    .get(spreadsheetId=sid, range=target_range, valueRenderOption=render_option)
-                    .execute()
-                )
-
-            return self._execute_with_retry(
-                _call,
+        def _fetch_render(render_option: str, fetch_range: str) -> Dict[str, Any]:
+            return self._request_json(
+                f"{encoded_sid}/values/{quote(fetch_range, safe='')}",
+                params={"valueRenderOption": render_option, "fields": "range,values"},
                 context=f"worksheet_snapshot_{render_option.lower()}",
-                target=target_range,
+                target=fetch_range,
             )
 
-        unformatted_resp = _fetch_render("UNFORMATTED_VALUE")
-        formatted_resp = _fetch_render("FORMATTED_VALUE")
-        formula_resp = _fetch_render("FORMULA")
+        unformatted_resp = _fetch_render("UNFORMATTED_VALUE", target_range)
+        u_values = unformatted_resp.get("values", [])
+
+        # Tighten secondary render ranges around populated rows/cols to avoid scanning giant blank grids
+        render_range = target_range
+        if value_range is None:
+            ws_meta = next(
+                (w for w in meta.get("worksheets", []) if (w.get("title") or "").strip().lower() == ws.lower()),
+                None,
+            )
+            grid_rows = int((ws_meta or {}).get("row_count") or 0)
+            grid_cols = int((ws_meta or {}).get("column_count") or 0)
+            u_rows = len(u_values)
+            u_cols = max((len(r) for r in u_values), default=0)
+            if u_rows > 0 and u_cols > 0:
+                bound_rows = max(u_rows + 25, 30)
+                bound_cols = max(u_cols + 4, 26)
+            else:
+                bound_rows = 50
+                bound_cols = 26
+            if grid_rows > 0:
+                bound_rows = min(grid_rows, bound_rows)
+            if grid_cols > 0:
+                bound_cols = min(grid_cols, bound_cols)
+            render_range = f"'{escaped_ws}'!A1:{_col_letter(bound_cols)}{bound_rows}"
+
+        formatted_resp = _fetch_render("FORMATTED_VALUE", render_range)
+        formula_resp = _fetch_render("FORMULA", render_range)
 
         return {
             "spreadsheet_id": sid,
             "spreadsheet_title": spreadsheet_title,
             "worksheet_name": ws,
             "used_range": unformatted_resp.get("range") or formatted_resp.get("range") or target_range,
-            "unformatted_values": unformatted_resp.get("values", []),
+            "unformatted_values": u_values,
             "formatted_values": formatted_resp.get("values", []),
             "formula_values": formula_resp.get("values", []),
         }
 
 
 _default_sheets_client: Optional[SheetsClientProtocol] = None
+_singleton_live_client: Optional[GoogleSheetsClient] = None
+_client_singleton_lock = threading.Lock()
 
 
 def get_google_sheets_client() -> SheetsClientProtocol:
-    global _default_sheets_client
+    global _default_sheets_client, _singleton_live_client
     if _default_sheets_client is not None:
         return _default_sheets_client
-    return GoogleSheetsClient()
+    with _client_singleton_lock:
+        if _singleton_live_client is None:
+            _singleton_live_client = GoogleSheetsClient()
+        return _singleton_live_client
 
 
 def set_google_sheets_client_override(client: Optional[SheetsClientProtocol]) -> None:

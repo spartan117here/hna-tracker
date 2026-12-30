@@ -21,7 +21,7 @@ class SheetSyncSourceCreate(BaseModel):
     data_start_row: int = Field(default=2, ge=2, le=500)
     column_mapping: Dict[str, Optional[str]] = Field(default_factory=dict)
     sync_enabled: bool = True
-    conflict_policy: Literal["preserve_manual", "sheet_wins"] = "preserve_manual"
+    conflict_policy: Literal["preserve_manual", "sheet_wins"] = "sheet_wins"
     deletion_policy: Literal["soft_deactivate", "flag_reconciliation", "ignore"] = "soft_deactivate"
 
 
@@ -194,9 +194,54 @@ class WorksheetSnapshotOut(BaseModel):
     last_error_message: Optional[str] = None
     section_a_present: bool = False
     section_a_title: Optional[str] = None
+    section_a_sheet_banners: List[str] = Field(default_factory=list)
     section_a_header_row: Optional[int] = None
     section_a_columns: List[WorksheetSectionAColumnOut] = Field(default_factory=list)
     section_a_rows: List[WorksheetSectionARowOut] = Field(default_factory=list)
     section_a_totals: Optional[WorksheetSectionARowOut] = None
     section_b_meta: Dict[str, Any] = Field(default_factory=dict)
     cells: List[WorksheetSnapshotCellOut] = Field(default_factory=list)
+
+
+class WorksheetSectionBColumnOut(BaseModel):
+    column_letter: str
+    column_index: int
+    header: str
+    key: str
+
+
+class WorksheetSectionBCellOut(BaseModel):
+    coordinate: str
+    value: Optional[str] = None
+    display_value: Optional[str] = None
+    formula: Optional[str] = None
+    value_type: str = "blank"
+
+
+class WorksheetSectionBRowOut(BaseModel):
+    row_number: int
+    cells: Dict[str, WorksheetSectionBCellOut] = Field(default_factory=dict)
+
+
+class WorksheetSectionBOut(BaseModel):
+    has_snapshot: bool
+    source_id: Optional[int] = None
+    snapshot_id: Optional[int] = None
+    revision_number: int = 0
+    spreadsheet_title: Optional[str] = None
+    worksheet_name: Optional[str] = None
+    used_range: Optional[str] = None
+    captured_at: Optional[datetime] = None
+    last_synced_at: Optional[datetime] = None
+    last_sync_status: Optional[str] = None
+    last_error_message: Optional[str] = None
+    section_b_title: Optional[str] = None
+    header_row: Optional[int] = None
+    data_start_row: Optional[int] = None
+    columns: List[WorksheetSectionBColumnOut] = Field(default_factory=list)
+    source_options: List[str] = Field(default_factory=list)
+    items: List[WorksheetSectionBRowOut] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 50
+    total_pages: int = 1

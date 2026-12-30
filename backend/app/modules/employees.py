@@ -4,7 +4,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.deps import (
     ROLE_ADMIN,
@@ -80,24 +80,44 @@ def list_employees(
     scoped_branch_id = enforce_branch_access(current, branch_id)
     scoped_employee_id = enforce_employee_access(current, None)
 
-    stmt = select(Employee).options(
-        joinedload(Employee.current_branch),
-        joinedload(Employee.branch_history).joinedload(EmployeeBranchHistory.branch),
-    )
+    base_filter = select(Employee.id)
     if scoped_branch_id is not None:
-        stmt = stmt.where(Employee.current_branch_id == scoped_branch_id)
+        base_filter = base_filter.where(Employee.current_branch_id == scoped_branch_id)
     if scoped_employee_id is not None:
-        stmt = stmt.where(Employee.id == scoped_employee_id)
+        base_filter = base_filter.where(Employee.id == scoped_employee_id)
     if active_only:
-        stmt = stmt.where(Employee.is_active.is_(True))
+        base_filter = base_filter.where(Employee.is_active.is_(True))
     if search:
         q = f"%{search.strip()}%"
-        stmt = stmt.where(or_(Employee.employee_name.ilike(q), Employee.employee_code.ilike(q)))
+        base_filter = base_filter.where(or_(Employee.employee_name.ilike(q), Employee.employee_code.ilike(q)))
 
-    rows = list(db.execute(stmt.order_by(Employee.employee_name)).unique().scalars().all())
-    total = len(rows)
+    filtered_sq = base_filter.subquery()
+    total = db.execute(select(func.count()).select_from(filtered_sq)).scalar_one()
     start = (page - 1) * page_size
-    sliced = rows[start : start + page_size]
+    page_ids = list(
+        db.execute(
+            base_filter.order_by(Employee.employee_name, Employee.id).offset(start).limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    if page_ids:
+        sliced = list(
+            db.execute(
+                select(Employee)
+                .options(
+                    selectinload(Employee.current_branch),
+                    selectinload(Employee.branch_history).selectinload(EmployeeBranchHistory.branch),
+                )
+                .where(Employee.id.in_(page_ids))
+                .order_by(Employee.employee_name, Employee.id)
+            )
+            .scalars()
+            .all()
+        )
+    else:
+        sliced = []
+
     return PaginatedResponse(
         items=[_to_employee_out(e) for e in sliced],
         total=total,

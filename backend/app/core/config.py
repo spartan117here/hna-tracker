@@ -183,7 +183,7 @@ class Settings(BaseSettings):
     HNA_GOOGLE_WORKSHEET: str = "Guest Tracker"
     HNA_GOOGLE_HEADER_ROW: int = 23
     GOOGLE_SHEETS_RECONCILE_INTERVAL_SECONDS: int = 300
-    GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS: int = 30
+    GOOGLE_SHEETS_SYNC_POLL_INTERVAL_SECONDS: int = 15
 
     model_config = SettingsConfigDict(
         env_file=".env",

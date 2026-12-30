@@ -16,7 +16,7 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
     staleTime: 0,
     refetchInterval: (query) => {
       const sec = query.state.data?.poll_interval_seconds;
-      return typeof sec === "number" && sec >= 15 ? sec * 1000 : 30000;
+      return typeof sec === "number" && sec >= 5 ? sec * 1000 : 15000;
     },
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
