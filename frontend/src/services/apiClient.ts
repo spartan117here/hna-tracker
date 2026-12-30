@@ -1,6 +1,17 @@
 import axios from "axios";
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
+export function resolveApiBaseUrl(
+  envBaseUrl: string | undefined = import.meta.env.VITE_API_BASE_URL,
+  isDev: boolean = import.meta.env.DEV
+): string {
+  const raw = (envBaseUrl || "").trim().replace(/\/+$/, "");
+  if (isDev && (!raw || /^https?:\/\/(localhost|127\.0\.0\.1):8000\/api\/v1$/i.test(raw))) {
+    return "/api/v1";
+  }
+  return raw || "http://localhost:8000/api/v1";
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,

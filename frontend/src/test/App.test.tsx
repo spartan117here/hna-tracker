@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AxiosError, AxiosHeaders } from "axios";
 import { AuthProvider } from "../context/AuthContext";
 import { App } from "../App";
-import { apiClient } from "../services/apiClient";
+import { apiClient, resolveApiBaseUrl } from "../services/apiClient";
 import { formatINR, statusVariant } from "../components/UI";
 
 function renderApp(initialPath = "/login") {
@@ -36,6 +36,16 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
   beforeEach(() => {
     localStorage.clear();
     vi.restoreAllMocks();
+  });
+
+  it("uses relative /api/v1 base URL in local dev for proxy/tunnel safety while preserving Render URL in production builds", () => {
+    expect(resolveApiBaseUrl("http://localhost:8000/api/v1", true)).toBe("/api/v1");
+    expect(resolveApiBaseUrl("http://127.0.0.1:8000/api/v1/", true)).toBe("/api/v1");
+    expect(resolveApiBaseUrl("", true)).toBe("/api/v1");
+    expect(resolveApiBaseUrl("https://hna-tracker.onrender.com/api/v1", false)).toBe(
+      "https://hna-tracker.onrender.com/api/v1"
+    );
+    expect(apiClient.defaults.baseURL).toBe("/api/v1");
   });
 
   it("renders simplified HNA Tracker login screen with show/hide password toggle and no role clutter", async () => {
@@ -195,16 +205,33 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
     const bottomNav = await screen.findByRole("navigation", { name: /Mobile Bottom Navigation/i });
     expect(bottomNav).toHaveTextContent("Dashboard");
     expect(bottomNav).toHaveTextContent("Customers");
-    expect(bottomNav).toHaveTextContent("Settings");
+    expect(bottomNav).not.toHaveTextContent("Settings");
 
-    // Removed obsolete app-only sections must never appear
+    // Removed obsolete app-only sections, clutter headers, refresh button, and bottom customer list card must never appear
     expect(screen.queryByText(/No Response \/ Pending/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Invitation Status Breakdown/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Inviting Staff Summary/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Eligible Purchases/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^Dashboard$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Refresh$/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Swipe table/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Live summary mirrored from Guest Tracker/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Open Customers/i })).not.toBeInTheDocument();
 
-    // Exact worksheet banners, dynamic Section A headers (Personal Invites, Walk-ins), rows, and formulas appear
-    expect(await screen.findByText(/Pothys Swarna Mahal HNI Invite Tracker/i)).toBeInTheDocument();
+    // Mobile header contains only "HNA Tracker" + top-right Logout button (no diamond icon, subtext, synced pill, or refresh icon)
+    const mobileHeader = document.querySelector("header.md\\:hidden");
+    expect(mobileHeader).not.toBeNull();
+    expect(mobileHeader?.textContent).toBe("HNA Tracker");
+    const mobileBtns = mobileHeader?.querySelectorAll("button") || [];
+    expect(mobileBtns.length).toBe(1);
+    expect(mobileBtns[0].getAttribute("aria-label")).toBe("Logout");
+
+    // KPI cards have no left-border shade (border-l-4 removed) and table renders single concise title with Branch instead of Source
+    expect(await screen.findByText("Branch-Wise Invitation Progress")).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /^Branch$/i })).toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: /^Source$/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/2 branch rows in Section A/i)).toBeInTheDocument();
+    expect(document.querySelectorAll(".border-l-4").length).toBe(0);
     expect(screen.getAllByText("Personal Invites").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Walk-ins")).toBeInTheDocument();
     expect(screen.getByText("Chromepet")).toBeInTheDocument();
@@ -214,9 +241,20 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
     expect(screen.getByTitle(/Google Sheet D20 formula: =SUM\(D7:D19\)/i)).toBeInTheDocument();
     expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(1); // Cleared Padi cell
 
+    // Pull-to-refresh touch gesture at top of viewport refetches active operational data cleanly
+    // and root container must NOT have overflow-x-hidden / overscroll-y-contain which trap mobile scroll
+    const rootShell = document.querySelector(".min-h-screen.flex.flex-col");
+    expect(rootShell).not.toBeNull();
+    expect(rootShell?.className).not.toContain("overflow-x-hidden");
+    expect(rootShell?.className).not.toContain("overscroll-y-contain");
+    fireEvent.touchStart(rootShell!, { touches: [{ clientX: 120, clientY: 10 }] });
+    fireEvent.touchMove(rootShell!, { touches: [{ clientX: 120, clientY: 140 }] });
+    expect(await screen.findByText(/Release to refresh/i)).toBeInTheDocument();
+    fireEvent.touchEnd(rootShell!);
+
     dashView.unmount();
     const oldRouteView = renderApp("/purchases");
-    expect((await screen.findAllByText("Invite progress by source")).length).toBeGreaterThanOrEqual(1);
+    expect((await screen.findAllByText("Branch-Wise Invitation Progress")).length).toBeGreaterThanOrEqual(1);
     oldRouteView.unmount();
   });
 
@@ -358,9 +396,11 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
 
     const custView = renderApp("/customers");
 
-    // 1. No raw spreadsheet table exists; KPI totals & cards render
+    // 1. No raw spreadsheet table or Refresh button exists; KPI totals & cards render
     expect(await screen.findByText("Anitha Krishnan")).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Refresh$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Export Excel/i })).toBeInTheDocument();
     expect(screen.getByText("225.5 g")).toBeInTheDocument();
     expect(screen.getByText("3.5 cts")).toBeInTheDocument();
     expect(screen.getByText("40 g")).toBeInTheDocument();
@@ -444,6 +484,17 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
     renderApp("/customers");
     expect(await screen.findByText(/No Customer Records Synced Yet/i)).toBeInTheDocument();
     expect(screen.queryByText("Category Distribution")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Refresh$/i })).not.toBeInTheDocument();
+    const catSelect = screen.getByLabelText(/Filter by Category/i) as HTMLSelectElement;
+    const catOptionTexts = Array.from(catSelect.options).map((o) => o.value);
+    expect(catOptionTexts).toEqual([
+      "",
+      "New HNI",
+      "Existing Swarna Mahal customer",
+      "Pothys textile HNI",
+      "Top vendor",
+      "Other",
+    ]);
   });
 
   it("formats INR currency and badge variants accurately", () => {
@@ -453,51 +504,34 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
     expect(statusVariant("No-show")).toBe("danger");
   });
 
-  it("renders streamlined Settings status without technical snapshot revisions or obsolete admin forms", async () => {
+  it("removes Settings from navigation and redirects /settings cleanly to Dashboard", async () => {
     vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
       if (url === "/auth/me") return { data: mockUser } as any;
-      if (url === "/sheets-sync/live-revision") {
-        return {
-          data: {
-            revision: "s4-h123456-t100-src1-ok",
-            snapshot_revision: 4,
-            active_sources_count: 1,
-            last_synced_at: "2026-12-30T12:00:00Z",
-            last_checked_at: "2026-12-30T12:05:00Z",
-            webhook_event_count: 2,
-            last_sync_status: "synced",
-            sync_enabled: true,
-            poll_interval_seconds: 8,
-          },
-        } as any;
-      }
       if (url === "/sheets-sync/snapshot") {
         return {
           data: {
             has_snapshot: true,
-            revision_number: 4,
-            worksheet_name: "Guest Tracker",
-            used_range: "'Guest Tracker'!A1:N30",
+            section_a_present: true,
+            section_a_columns: [
+              { key: "source", label: "Source", col_index: 2, col_letter: "B" },
+              { key: "invite_target", label: "Invite target", col_index: 3, col_letter: "C" },
+            ],
+            section_a_rows: [],
+            section_a_totals: null,
+            section_b_meta: { columns: [], non_empty_row_count: 0 },
           },
         } as any;
       }
-      return { data: [] } as any;
+      return { data: { kpis: {}, source_progress: [] } } as any;
     });
 
     localStorage.setItem("hna_access_token", "mock-jwt-token");
     localStorage.setItem("hna_user", JSON.stringify(mockUser));
 
     renderApp("/settings");
-    expect(await screen.findByText("Google Sheets Sync Status")).toBeInTheDocument();
-    expect(await screen.findByText(/Every 8 seconds/i)).toBeInTheDocument();
-    expect(screen.getByText("Last Checked")).toBeInTheDocument();
-    expect(screen.getByText("Account / Change Password")).toBeInTheDocument();
-
-    // Technical snapshot range & internal revision IDs must not clutter business Settings
-    expect(screen.queryByText(/A1:N30/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Participating Branches/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Employee Management/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Event Details/i)).not.toBeInTheDocument();
+    expect(await screen.findByText("Branch-Wise Invitation Progress")).toBeInTheDocument();
+    expect(screen.queryByText("Google Sheets Sync Status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Settings/i })).not.toBeInTheDocument();
   });
 
   it("distinguishes connection, rate-limit, server, and 401 credential errors on LoginPage", async () => {
@@ -553,14 +587,24 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
     fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: "test-secret" } });
     fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
 
-    expect(await screen.findByText("Invite progress by source")).toBeInTheDocument();
+    expect(await screen.findByText("Branch-Wise Invitation Progress")).toBeInTheDocument();
     expect(postSpy).toHaveBeenCalledWith("/auth/login", { username: "HNA_TRACKER", password: "test-secret" });
 
     firstRender.unmount();
     renderApp("/");
-    expect(await screen.findByText("Invite progress by source")).toBeInTheDocument();
+    expect(await screen.findByText("Branch-Wise Invitation Progress")).toBeInTheDocument();
 
-    fireEvent.click((await screen.findAllByRole("button", { name: /Logout/i }))[0]);
+    // Clicking Logout asks for confirmation first; Cancel keeps session active; Confirm Logout logs out
+    fireEvent.click((await screen.findAllByRole("button", { name: /^Logout$/i }))[0]);
+    expect(await screen.findByText(/Are you sure you want to log out of HNA Tracker\?/i)).toBeInTheDocument();
+    expect(postSpy).not.toHaveBeenCalledWith("/auth/logout");
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+    expect(screen.queryByText(/Are you sure you want to log out of HNA Tracker\?/i)).not.toBeInTheDocument();
+    expect(localStorage.getItem("hna_access_token")).toBe("live-jwt-token");
+
+    fireEvent.click((await screen.findAllByRole("button", { name: /^Logout$/i }))[0]);
+    fireEvent.click(await screen.findByRole("button", { name: /^Confirm Logout$/i }));
     expect(await screen.findByText(/HNA Tracker Sign In/i)).toBeInTheDocument();
     expect(localStorage.getItem("hna_access_token")).toBeNull();
     expect(postSpy).toHaveBeenCalledWith("/auth/logout");
@@ -675,8 +719,8 @@ describe("HNA Tracker Single-Source-of-Truth Frontend Suite", () => {
     localStorage.setItem("hna_user", JSON.stringify(mockUser));
 
     const view = renderApp("/");
-    expect(await screen.findByText("Live summary mirrored from Guest Tracker")).toBeInTheDocument();
-    expect(screen.getAllByText("123").length).toBeGreaterThanOrEqual(2);
+    expect(await screen.findByText("Branch-Wise Invitation Progress")).toBeInTheDocument();
+    expect((await screen.findAllByText("123")).length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText("300").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByTitle(/Google Sheet D20 formula: =SUM\(D7:D19\)/i)).toBeInTheDocument();
     const snapshotCountBeforeNoopCheck = snapshotFetchCount;

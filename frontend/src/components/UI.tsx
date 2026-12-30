@@ -42,16 +42,9 @@ export const KpiCard: React.FC<{
   sublabel?: string;
   icon?: React.ReactNode;
   accent?: "navy" | "gold" | "emerald" | "amber";
-}> = ({ label, value, sublabel, icon, accent = "navy" }) => {
-  const accentBorder = {
-    navy: "border-l-navy-900",
-    gold: "border-l-gold-500",
-    emerald: "border-l-emerald-600",
-    amber: "border-l-amber-600",
-  }[accent];
-
+}> = ({ label, value, sublabel, icon }) => {
   return (
-    <div className={`bg-white border border-slate-200 border-l-4 ${accentBorder} rounded-lg p-3.5 sm:p-4 shadow-sm min-w-0`}>
+    <div className="bg-white border border-slate-200 rounded-lg p-3.5 sm:p-4 shadow-sm min-w-0">
       <div className="flex items-start justify-between gap-2">
         <p className="text-[11px] sm:text-xs font-medium uppercase tracking-wide text-slate-500 leading-tight">{label}</p>
         {icon && <div className="text-slate-400 shrink-0">{icon}</div>}
@@ -149,6 +142,67 @@ export const MobileModal: React.FC<{
     </div>
   </div>
 );
+
+export const ConfirmLogoutModal: React.FC<{
+  open: boolean;
+  isPending?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}> = ({ open, isPending = false, onCancel, onConfirm }) => {
+  if (!open) return null;
+  return (
+    <div
+      className="fixed inset-0 bg-navy-950/60 z-50 flex items-center justify-center p-4"
+      onClick={() => !isPending && onCancel()}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-logout-title"
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white w-full max-w-sm rounded-xl border border-slate-200 shadow-2xl overflow-hidden"
+      >
+        <div className="px-5 py-3.5 bg-navy-900 text-white border-b border-navy-800 flex items-center justify-between">
+          <h3 id="confirm-logout-title" className="text-sm sm:text-base font-semibold">
+            Confirm Logout
+          </h3>
+          <button
+            type="button"
+            disabled={isPending}
+            onClick={onCancel}
+            aria-label="Close confirmation dialog"
+            className="w-8 h-8 flex items-center justify-center rounded text-slate-300 hover:text-white hover:bg-navy-800 disabled:opacity-50"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-5 space-y-4">
+          <p className="text-sm text-slate-600 leading-relaxed">
+            Are you sure you want to log out of HNA Tracker?
+          </p>
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={isPending}
+              onClick={onCancel}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isPending}
+              onClick={onConfirm}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium rounded-md bg-rose-700 hover:bg-rose-800 text-white disabled:opacity-50"
+            >
+              {isPending ? "Logging out..." : "Confirm Logout"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 export function statusVariant(status: string): "neutral" | "success" | "warning" | "danger" | "gold" | "navy" {
   const s = status.toLowerCase();

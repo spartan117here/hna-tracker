@@ -21,6 +21,11 @@ function getClientSyncState(qc: QueryClient): ClientSyncCacheState {
   return entry;
 }
 
+export function resetClientSyncEtag(qc: QueryClient): void {
+  const state = getClientSyncState(qc);
+  state.etag = null;
+}
+
 function readHeaderValue(headers: unknown, key: string): string | null {
   if (!headers || typeof headers !== "object") return null;
   const h = headers as Record<string, unknown> & { get?: (k: string) => string | null };
@@ -32,7 +37,10 @@ function readHeaderValue(headers: unknown, key: string): string | null {
   return matchKey && h[matchKey] ? String(h[matchKey]) : null;
 }
 
-export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
+export const LiveSyncWatcher: React.FC<{ compact?: boolean; headless?: boolean }> = ({
+  compact = false,
+  headless = false,
+}) => {
   const qc = useQueryClient();
   const syncState = getClientSyncState(qc);
 
@@ -109,6 +117,20 @@ export const LiveSyncWatcher: React.FC<{ compact?: boolean }> = ({ compact = fal
     invalidateHnaOperationalQueries(qc);
     refetch();
   };
+
+  if (headless) {
+    if (!hasError) return null;
+    return (
+      <div
+        role="status"
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-rose-300 bg-rose-50 text-rose-800 text-xs font-medium max-w-xs"
+        title={tooltipText}
+      >
+        <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+        <span className="truncate">{syncErrorMsg}</span>
+      </div>
+    );
+  }
 
   if (compact) {
     return (

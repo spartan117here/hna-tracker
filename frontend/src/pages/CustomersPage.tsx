@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   ArrowRight,
   Award,
@@ -9,7 +9,6 @@ import {
   Filter,
   Gem,
   Phone,
-  RefreshCw,
   Search,
   Sparkles,
   UserCheck,
@@ -29,7 +28,6 @@ import {
 } from "recharts";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
 import type { WorksheetSectionBResponse, WorksheetSectionBRow } from "../types/api";
-import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
 import {
   deriveFallbackAnalytics,
   formatSessionLabel,
@@ -39,6 +37,14 @@ import {
   resolveSectionBColumnRoles,
 } from "../utils/customerAnalytics";
 import { AlertBanner, Card, EmptyState, KpiCard, PageHeader, StatusBadge } from "../components/UI";
+
+const DEFAULT_CUSTOMER_CATEGORIES = [
+  "New HNI",
+  "Existing Swarna Mahal customer",
+  "Pothys textile HNI",
+  "Top vendor",
+  "Other",
+] as const;
 
 function displayOrDash(val: string): string {
   return val && val.trim() !== "" ? val : "—";
@@ -55,7 +61,6 @@ function sessionDisplayWithCode(raw: string): string {
 }
 
 export const CustomersPage: React.FC = () => {
-  const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
@@ -109,8 +114,24 @@ export const CustomersPage: React.FC = () => {
   }, [data?.source_options, analytics.source_distribution]);
 
   const categoryOptions = useMemo(() => {
-    if (data?.category_options && data.category_options.length > 0) return data.category_options;
-    return analytics.category_distribution.map((c) => c.label).filter((c) => c !== "Uncategorized");
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const addOption = (raw: string | null | undefined) => {
+      const clean = (raw || "").trim();
+      if (!clean || clean === "Uncategorized") return;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(clean);
+      }
+    };
+    if (data?.category_options && data.category_options.length > 0) {
+      data.category_options.forEach(addOption);
+    } else {
+      DEFAULT_CUSTOMER_CATEGORIES.forEach(addOption);
+      analytics.category_distribution.forEach((c) => addOption(c.label));
+    }
+    return merged;
   }, [data?.category_options, analytics.category_distribution]);
 
   const totalMatching = data?.total ?? rows.length;
@@ -186,11 +207,6 @@ export const CustomersPage: React.FC = () => {
     }
   };
 
-  const handleRefresh = () => {
-    invalidateHnaOperationalQueries(qc);
-    sectionBQuery.refetch();
-  };
-
   const coreRoleLetters = useMemo(() => {
     return new Set(Object.values(roles).filter((v): v is string => Boolean(v)));
   }, [roles]);
@@ -256,24 +272,14 @@ export const CustomersPage: React.FC = () => {
             : "Executive customer analytics and searchable guest directory"
         }
         actions={
-          <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
-            <button
-              type="button"
-              onClick={handleRefresh}
-              className="w-full sm:w-auto min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-navy-900"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${sectionBQuery.isFetching ? "animate-spin" : ""}`} />
-              Refresh
-            </button>
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              disabled={!hasAnyCustomers}
-              className="w-full sm:w-auto min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md disabled:opacity-50"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-gold-400" /> Export Excel
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            disabled={!hasAnyCustomers}
+            className="w-full sm:w-auto min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md disabled:opacity-50"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-gold-400" /> Export Excel
+          </button>
         }
       />
 

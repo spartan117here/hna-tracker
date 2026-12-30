@@ -1,7 +1,6 @@
 import React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, CheckCircle2, FileSpreadsheet, RefreshCw, Target, Users } from "lucide-react";
-import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { CheckCircle2, FileSpreadsheet, Target, Users } from "lucide-react";
 import { apiClient, extractErrorMessage } from "../services/apiClient";
 import type {
   DashboardResponse,
@@ -10,8 +9,7 @@ import type {
   WorksheetSectionARow,
   WorksheetSnapshot,
 } from "../types/api";
-import { AlertBanner, Card, KpiCard, PageHeader } from "../components/UI";
-import { invalidateHnaOperationalQueries } from "../utils/cacheInvalidation";
+import { AlertBanner, Card, KpiCard } from "../components/UI";
 
 function isBlankValue(val: unknown): boolean {
   return val === null || val === undefined || (typeof val === "string" && val.trim() === "");
@@ -62,8 +60,16 @@ function renderDynamicCell(
   );
 }
 
+function formatSectionAColumnHeader(col: WorksheetSectionAColumn): string {
+  const clean = (col.label || "").trim();
+  if (clean.toLowerCase() === "source" || (col.key === "source" && clean === "")) {
+    return "Branch";
+  }
+  return col.label;
+}
+
 const DEFAULT_FALLBACK_COLUMNS: WorksheetSectionAColumn[] = [
-  { key: "source", label: "Source", col_index: 2, col_letter: "B" },
+  { key: "source", label: "Branch", col_index: 2, col_letter: "B" },
   { key: "invite_target", label: "Invite target", col_index: 3, col_letter: "C" },
   { key: "personal_invitation", label: "Personal Invitation", col_index: 4, col_letter: "D" },
   { key: "confirmed_customers", label: "Confirmed Cust", col_index: 5, col_letter: "E" },
@@ -72,8 +78,6 @@ const DEFAULT_FALLBACK_COLUMNS: WorksheetSectionAColumn[] = [
 ];
 
 export const OverviewPage: React.FC = () => {
-  const qc = useQueryClient();
-
   const snapshotQuery = useQuery({
     queryKey: ["sheets-snapshot"],
     queryFn: async () => (await apiClient.get<WorksheetSnapshot>("/sheets-sync/snapshot")).data,
@@ -130,7 +134,6 @@ export const OverviewPage: React.FC = () => {
       }
     : null;
 
-  // Derive KPI labels and values strictly from actual Section A headers/totals and Section B row count
   const colLabelByKey = new Map(sectionAColumns.map((c) => [c.key, c.label]));
   const targetKpiLabel = colLabelByKey.get("invite_target") || "Invite target";
   const personalKpiLabel = colLabelByKey.get("personal_invitation") || "Personal Invitation";
@@ -180,39 +183,10 @@ export const OverviewPage: React.FC = () => {
     dash?.worksheet_snapshot?.last_error_message ||
     null;
 
-  const pageSubtitle =
-    snapshot?.section_a_sheet_banners && snapshot.section_a_sheet_banners.length > 0
-      ? snapshot.section_a_sheet_banners.join(" · ")
-      : snapshot?.spreadsheet_title
-      ? `${snapshot.spreadsheet_title} · ${snapshot.worksheet_name || "Guest Tracker"}`
-      : "Live mirror of Google Sheet Guest Tracker";
-
-  const handleRefresh = () => {
-    invalidateHnaOperationalQueries(qc);
-    snapshotQuery.refetch();
-    dashboardQuery.refetch();
-  };
-
   const isLoading = snapshotQuery.isLoading && dashboardQuery.isLoading;
-  const isFetching = snapshotQuery.isFetching || dashboardQuery.isFetching;
 
   return (
     <div>
-      <PageHeader
-        title="Dashboard"
-        subtitle={pageSubtitle}
-        actions={
-          <button
-            type="button"
-            onClick={handleRefresh}
-            className="w-full sm:w-auto min-h-[40px] px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 inline-flex items-center justify-center gap-1.5"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
-        }
-      />
-
       {(snapshotQuery.isError || dashboardQuery.isError) && (
         <div className="mb-4">
           <AlertBanner type="error" title="Could Not Load Worksheet Data">
@@ -240,9 +214,8 @@ export const OverviewPage: React.FC = () => {
           <KpiCard
             label={targetKpiLabel}
             value={targetKpiVal}
-            sublabel={`${sectionARows.length} source row${sectionARows.length === 1 ? "" : "s"} in Section A`}
+            sublabel={`${sectionARows.length} branch row${sectionARows.length === 1 ? "" : "s"} in Section A`}
             icon={<Target className="w-4 h-4 sm:w-5 sm:h-5" />}
-            accent="navy"
           />
           <KpiCard
             label={personalKpiLabel}
@@ -253,14 +226,12 @@ export const OverviewPage: React.FC = () => {
                 : "From worksheet Total row"
             }
             icon={<Users className="w-4 h-4 sm:w-5 sm:h-5" />}
-            accent="gold"
           />
           <KpiCard
             label={confirmedKpiLabel}
             value={confirmedKpiVal}
             sublabel={confirmedSublabel}
             icon={<CheckCircle2 className="w-4 h-4 sm:w-5 sm:h-5" />}
-            accent="emerald"
           />
           <KpiCard
             label={sectionBTitle}
@@ -271,25 +242,15 @@ export const OverviewPage: React.FC = () => {
                 : "Synchronized customer rows"
             }
             icon={<FileSpreadsheet className="w-4 h-4 sm:w-5 sm:h-5" />}
-            accent="navy"
           />
         </div>
       )}
 
-      {/* Dynamic Section A Worksheet Table */}
-      <Card
-        title={snapshot?.section_a_title || "Invite progress by source"}
-        subtitle={
-          snapshot
-            ? `Live summary mirrored from ${snapshot.worksheet_name || "Guest Tracker"}`
-            : "Awaiting initial full-worksheet snapshot synchronization"
-        }
-        actions={<span className="text-[11px] font-medium text-gold-700 sm:hidden">Swipe table →</span>}
-        className="mb-5"
-      >
+      {/* Branch-Wise Invitation Progress Table */}
+      <Card title="Branch-Wise Invitation Progress">
         {sectionARows.length === 0 && !sectionATotalRow ? (
           <div className="py-8 text-center text-xs text-slate-500">
-            No Section A summary rows found in the connected worksheet.
+            No branch summary rows found in the connected worksheet.
           </div>
         ) : (
           <div className="overflow-x-auto -mx-4 sm:mx-0">
@@ -307,7 +268,7 @@ export const OverviewPage: React.FC = () => {
                             : "py-2.5 px-3 text-right whitespace-nowrap"
                         }
                       >
-                        {col.label}
+                        {formatSectionAColumnHeader(col)}
                       </th>
                     );
                   })}
@@ -357,40 +318,6 @@ export const OverviewPage: React.FC = () => {
               )}
             </table>
           </div>
-        )}
-      </Card>
-
-      {/* Section B Relationship Banner */}
-      <Card
-        title={sectionBTitle}
-        subtitle={`Row ${snapshot?.section_b_meta?.header_row || 23} headers · ${sectionBCount} populated customer row${
-          sectionBCount === 1 ? "" : "s"
-        } below Section A`}
-        actions={
-          <Link
-            to="/customers"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-navy-900 hover:bg-navy-800 text-white rounded-md"
-          >
-            Open Customers <ArrowRight className="w-3.5 h-3.5 text-gold-400" />
-          </Link>
-        }
-      >
-        {sectionBColumns.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5">
-            {sectionBColumns.map((col) => (
-              <span
-                key={`${col.column_letter}-${col.header}`}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-slate-50 text-[11px] text-slate-700"
-              >
-                <span className="font-mono text-[10px] text-slate-400">{col.column_letter}</span>
-                <span>{col.header}</span>
-              </span>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-slate-500">
-            Open the Customers tab to view and search synchronized Section B worksheet rows.
-          </p>
         )}
       </Card>
     </div>

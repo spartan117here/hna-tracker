@@ -845,6 +845,18 @@ def _fetch_snapshot_bundle(
     """Fetch complete used worksheet snapshot (UNFORMATTED_VALUE, FORMATTED_VALUE, FORMULA)."""
     if hasattr(client, "get_sheet_snapshot"):
         bundle = client.get_sheet_snapshot(source.spreadsheet_id, source.worksheet_name)
+        col_validations = bundle.get("column_validations") or {}
+        if not col_validations and hasattr(client, "get_worksheet_validations"):
+            start_r = max(1, int(getattr(source, "data_start_row", 24) or 24))
+            try:
+                col_validations = client.get_worksheet_validations(
+                    source.spreadsheet_id,
+                    source.worksheet_name,
+                    sample_start_row=start_r,
+                    sample_end_row=start_r + 2,
+                )
+            except Exception:
+                col_validations = {}
         return {
             "spreadsheet_id": bundle.get("spreadsheet_id") or source.spreadsheet_id,
             "spreadsheet_title": bundle.get("spreadsheet_title"),
@@ -853,6 +865,7 @@ def _fetch_snapshot_bundle(
             "unformatted_values": bundle.get("unformatted_values") or [],
             "formatted_values": bundle.get("formatted_values") or bundle.get("unformatted_values") or [],
             "formula_values": bundle.get("formula_values") or [],
+            "column_validations": col_validations,
         }
 
     values = client.get_sheet_values(source.spreadsheet_id, source.worksheet_name)
@@ -1236,13 +1249,16 @@ def _build_full_snapshot_artifacts(
         if section_b_title:
             break
 
-    section_b_meta = {
+    section_b_meta: Dict[str, Any] = {
         "title": section_b_title,
         "header_row": source.header_row_index,
         "data_start_row": source.data_start_row,
         "columns": cols_b,
         "non_empty_row_count": len(rows_b),
     }
+    column_validations = snapshot_bundle.get("column_validations") or {}
+    if column_validations:
+        section_b_meta["column_validations"] = column_validations
 
     # Stream canonical SHA-256 directly without buffering a duplicate hash_rows tuple list or huge JSON blob
     hasher = hashlib.sha256()
@@ -3001,6 +3017,15 @@ _NEGATIVE_DATE_ENTRIES = {
 }
 
 
+GUEST_TRACKER_CATEGORIES: tuple[str, ...] = (
+    "New HNI",
+    "Existing Swarna Mahal customer",
+    "Pothys textile HNI",
+    "Top vendor",
+    "Other",
+)
+
+
 def _identify_section_b_column_roles(ordered_columns: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
     """
     Positionally map Section B columns to semantic roles so duplicated headers like
@@ -3385,7 +3410,8 @@ def get_published_section_b_rows(
     source_col_letter = roles.get("source")
     cat_col_letter = roles.get("customer_category")
 
-    # Build source & category options strictly from what exists in the worksheet snapshot
+    # Build source & category options from live Google Sheets structure, dropdown validations, and rows
+    col_validations = sb_meta.get("column_validations") or {}
     seen_sources: List[str] = []
     seen_sources_lower: set[str] = set()
     for sa_row in snap.get("section_a_rows") or []:
@@ -3394,6 +3420,11 @@ def get_published_section_b_rows(
             seen_sources_lower.add(lbl.lower())
             seen_sources.append(lbl)
     if source_col_letter:
+        for lbl in col_validations.get(source_col_letter) or []:
+            canon = _normalize_source(_normalize_cell_str(lbl))
+            if canon and canon.lower() not in seen_sources_lower:
+                seen_sources_lower.add(canon.lower())
+                seen_sources.append(canon)
         for r_num in sorted(rows_by_num):
             lbl = _row_cell_text(rows_by_num[r_num], source_col_letter)
             canon = _normalize_source(lbl)
@@ -3403,6 +3434,23 @@ def get_published_section_b_rows(
 
     seen_categories: List[str] = []
     seen_categories_lower: set[str] = set()
+    sheet_cat_validation = (
+        col_validations.get(cat_col_letter)
+        if cat_col_letter and isinstance(col_validations.get(cat_col_letter), list)
+        else col_validations.get("E")
+        if isinstance(col_validations.get("E"), list)
+        else None
+    )
+    seed_categories = (
+        sheet_cat_validation
+        if sheet_cat_validation
+        else list(GUEST_TRACKER_CATEGORIES)
+    )
+    for cat_opt in seed_categories:
+        clean_opt = _normalize_cell_str(cat_opt)
+        if clean_opt and clean_opt.lower() not in seen_categories_lower:
+            seen_categories_lower.add(clean_opt.lower())
+            seen_categories.append(clean_opt)
     if cat_col_letter:
         for r_num in sorted(rows_by_num):
             cat_val = _row_cell_text(rows_by_num[r_num], cat_col_letter)

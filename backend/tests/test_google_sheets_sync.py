@@ -93,6 +93,7 @@ class FakeGoogleSheetsClient:
             "unformatted_values": unformatted,
             "formatted_values": formatted,
             "formula_values": formulas,
+            "column_validations": ss.get("column_validations") or {},
         }
 
 
@@ -1865,13 +1866,20 @@ def test_etag_304_no_change_timestamps_and_analytics_positional_sessions(
     assert client.post(f"/api/v1/sheets-sync/sources/{sid}/initial-preview", headers=ops_hdrs).status_code == 200
     assert client.post(f"/api/v1/sheets-sync/sources/{sid}/initial-approve", headers=ops_hdrs).status_code == 200
 
-    # Verify zero-customer analytics payload is explicit & non-fabricated
+    # Verify zero-customer analytics payload is explicit & non-fabricated while category dropdown lists all sheet categories
     sb_empty = client.get("/api/v1/sheets-sync/section-b", headers=hdrs).json()
     assert sb_empty["total"] == 0
     assert sb_empty["analytics"]["total_customers"] == 0
     assert sb_empty["analytics"]["category_distribution"] == []
     assert sb_empty["analytics"]["source_distribution"] == []
     assert sb_empty["analytics"]["date_distribution"] == []
+    assert sb_empty["category_options"] == [
+        "New HNI",
+        "Existing Swarna Mahal customer",
+        "Pothys textile HNI",
+        "Top vendor",
+        "Other",
+    ]
     assert sb_empty["column_roles"]["feb6"] == "K"
     assert sb_empty["column_roles"]["feb6_session"] == "L"
     assert sb_empty["column_roles"]["feb7"] == "M"
@@ -2067,9 +2075,35 @@ def test_etag_304_no_change_timestamps_and_analytics_positional_sessions(
     assert sb_after_paste["analytics"]["total_gold_weight"] == 300.5
     assert sb_after_paste["analytics"]["total_diamond_cts"] == 4.25
     assert sb_after_paste["analytics"]["total_silver_weight"] == 50.5
-    # Verify literal 0 preserved for ANL-005 Gold & Diamond
+    # Verify literal 0 preserved for ANL-005 Gold & Diamond and category dropdown includes sheet options + row categories
     anl5 = [item for item in sb_after_paste["items"] if item["cells"]["B"]["display_value"] == "ANL-005"][0]
     assert anl5["cells"]["H"]["display_value"] == "0"
+    for expected_cat in (
+        "New HNI",
+        "Existing Swarna Mahal customer",
+        "Pothys textile HNI",
+        "Top vendor",
+        "Other",
+        "VIP HNI",
+        "Ultra HNI",
+    ):
+        assert expected_cat in sb_after_paste["category_options"]
+
+    # 6. Dynamic Google Sheet column_validations override takes precedence in snapshot metadata
+    fake.spreadsheets[ss_id]["column_validations"] = {
+        "E": [
+            "New HNI",
+            "Existing Swarna Mahal customer",
+            "Pothys textile HNI",
+            "Top vendor",
+            "Other",
+            "VVIP Platinum",
+        ]
+    }
+    rec_val = client.post("/api/v1/sheets-sync/reconcile-scheduled", headers={"X-HNA-Webhook-Secret": secret}, json={})
+    assert rec_val.status_code == 200
+    sb_with_val = client.get("/api/v1/sheets-sync/section-b", headers=hdrs).json()
+    assert "VVIP Platinum" in sb_with_val["category_options"]
 
 
 

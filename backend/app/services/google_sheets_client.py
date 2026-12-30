@@ -393,6 +393,100 @@ class GoogleSheetsClient:
         )
         return resp.get("values", [])
 
+    def _extract_row_dropdown_validations(
+        self,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        *,
+        sample_start_row: int = 24,
+        sample_end_row: int = 28,
+        max_cols: int = 26,
+    ) -> Dict[str, List[str]]:
+        """Read Google Sheets data validation dropdown options (ONE_OF_LIST / ONE_OF_RANGE) safely."""
+        escaped_ws = worksheet_name.replace("'", "''")
+        end_col = _col_letter(max(1, min(max_cols, 52)))
+        sample_range = f"'{escaped_ws}'!A{sample_start_row}:{end_col}{sample_end_row}"
+        try:
+            resp = self._request_json(
+                quote(spreadsheet_id, safe=""),
+                params={
+                    "ranges": sample_range,
+                    "includeGridData": "true",
+                    "fields": "sheets(data(rowData(values(dataValidation(condition(type,values(userEnteredValue)))))))",
+                },
+                context="worksheet_validations",
+                target=sample_range,
+            )
+        except Exception as exc:
+            logger.debug("Optional sheet data-validation lookup skipped for %s: %s", sample_range, exc)
+            return {}
+
+        validations_by_col: Dict[str, List[str]] = {}
+        range_cache: Dict[str, List[str]] = {}
+        for sheet in resp.get("sheets", []) or []:
+            for grid in sheet.get("data", []) or []:
+                for row_data in grid.get("rowData", []) or []:
+                    for idx0, cell_meta in enumerate(row_data.get("values", []) or []):
+                        col_ltr = _col_letter(idx0 + 1)
+                        if col_ltr in validations_by_col:
+                            continue
+                        dv = (cell_meta or {}).get("dataValidation") or {}
+                        cond = dv.get("condition") or {}
+                        cond_type = cond.get("type")
+                        raw_vals = cond.get("values") or []
+                        options: List[str] = []
+                        if cond_type == "ONE_OF_LIST":
+                            for item in raw_vals:
+                                txt = str((item or {}).get("userEnteredValue") or "").strip()
+                                if txt and txt not in options:
+                                    options.append(txt)
+                        elif cond_type == "ONE_OF_RANGE" and raw_vals:
+                            ref = str((raw_vals[0] or {}).get("userEnteredValue") or "").lstrip("=").strip()
+                            if ref:
+                                if ref not in range_cache:
+                                    try:
+                                        if "!" in ref:
+                                            ref_ws, ref_rng = ref.split("!", 1)
+                                            ref_ws = ref_ws.strip().strip("'")
+                                        else:
+                                            ref_ws, ref_rng = worksheet_name, ref
+                                        vals = self.get_sheet_values(spreadsheet_id, ref_ws, ref_rng)
+                                        collected: List[str] = []
+                                        for row_vals in vals:
+                                            for v in row_vals:
+                                                txt = str(v).strip() if v is not None else ""
+                                                if txt and txt not in collected:
+                                                    collected.append(txt)
+                                        range_cache[ref] = collected
+                                    except Exception:
+                                        range_cache[ref] = []
+                                options = list(range_cache[ref])
+                        if options:
+                            validations_by_col[col_ltr] = options
+        return validations_by_col
+
+    def get_worksheet_validations(
+        self,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        *,
+        sample_start_row: int = 24,
+        sample_end_row: int = 28,
+        max_cols: int = 26,
+    ) -> Dict[str, List[str]]:
+        """Public helper to fetch Google Sheets dropdown validation options without bloating get_sheet_snapshot."""
+        sid = extract_spreadsheet_id(spreadsheet_id)
+        ws = (worksheet_name or "").strip()
+        if not ws:
+            return {}
+        return self._extract_row_dropdown_validations(
+            sid,
+            ws,
+            sample_start_row=sample_start_row,
+            sample_end_row=sample_end_row,
+            max_cols=max_cols,
+        )
+
     def get_sheet_snapshot(
         self,
         spreadsheet_id: str,
